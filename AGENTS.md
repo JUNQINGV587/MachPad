@@ -6,8 +6,10 @@ Read README.md first; per-game notes in games/<game>/README.md.
 ## Rules
 - No game files, saves, profiles, certificates or build outputs in git (.gitignore covers them).
 - Game installs are read-only; the converter copies.
-- Nothing that bypasses DRM, anti-tamper, license or store-client checks belongs in this repo; reject
-  contributions that add such workarounds, decrypted binaries, keys, or code copied from Apple or games.
+- Store-client, DRM, anti-tamper or license checks may be bypassed only for games the user personally
+  owns and licensed through their own account; never for pirated or unlicensed copies. Do not include
+  decrypted game binaries, keys, or code copied from Apple or games; game-specific bypass behaviour must
+  stay behind a convert_app.py option.
 - Verify on the device (console, crash stack, screenshot, HUD) before calling anything fixed.
 - New macOS-only API: implement in shim/overrides/<Library>.m (generated stubs log what's missing).
 - Game-specific behaviour starts behind a convert_app.py option; generalize it once a second game needs it.
