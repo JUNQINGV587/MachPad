@@ -1,0 +1,167 @@
+# Linux 工具链：没有 Mac，把 macOS arm64 应用转成 iPad 应用
+
+状态：**2026-12-22 已实机验证**（iPad Pro 13" M5，iPadOS 27.4），全程在 Linux 上完成。
+已通过：HelloUIKit（UIKit + Scene 生命周期）、AppKit+Metal 探针、由 `tools-linux/convert_app.py`
+转换的 Cocoa Mini 应用。**尚未测试任何真实游戏。**
+
+## 1. 主机准备
+
+- Linux x86_64，工具链 + SDK 约占 8–10 GB，应用/游戏另算。
+- **Swift 6.4.x 工具链**（提供 clang 21、`llvm-nm`、`llvm-objdump` 等）。从
+  <https://www.swift.org/install/linux/> 下载压缩包，解压到 `~/toolchain/swift-6.4.3`，把 `usr/bin` 加入 PATH
+  （或设 `SWIFT_BIN`）。它**没有** `llvm-lipo`/`otool`/`install_name_tool`/`vtool`/`dyld_info`，MachPad 用
+  Python + LIEF 替代。
+- **usbmuxd + libimobiledevice 工具**（`idevicepair`、`ideviceinfo`、`idevicesyslog` 等）。
+  Debian：`apt install usbmuxd libimobiledevice-utils`；Fedora/Bazzite：`dnf install usbmuxd libimobiledevice-utils`。
+  （Debian 的 usbmuxd 只支持 USB，见 §7。）
+- **Python 3.11+** 与 venv：
+  ```bash
+  python3 -m venv ~/ipad-poc/pmd3
+  ~/ipad-poc/pmd3/bin/pip install pymobiledevice3 lief
+  ```
+  实测版本：pymobiledevice3 11.81.0、LIEF 1.0.0。
+- **xtool 1.26+**（<https://github.com/xtool-org/xtool>）。下载 `xtool-x86_64.AppImage`；没有 FUSE 时：
+  `chmod +x xtool-*.AppImage && ./xtool-*.AppImage --appimage-extract`，把 `squashfs-root/AppRun` 软链成 `xtool`。
+- **Xcode 27.x `.xip`**（如 27.3）：浏览器登录任意（免费）Apple ID 后，从
+  <https://developer.apple.com/download/all/?q=Xcode> 下载。不要解压。
+
+## 2. SDK 与设备
+
+```bash
+# Xcode.xip -> Darwin SDK bundle（含 iOS/macOS/模拟器 SDK 与打过补丁的 ld64.lld）
+xtool sdk install /path/Xcode_27.3.xip --slim
+xtool sdk status        # -> darwin.artifactbundle installed
+swift sdk list          # -> darwin
+
+# iPad：USB、解锁、开启开发者模式、信任本机
+idevicepair validate
+~/ipad-poc/pmd3/bin/pymobiledevice3 mounter auto-mount
+~/ipad-poc/pmd3/bin/pymobiledevice3 mounter query-developer-mode-status   # true
+
+# 登录用于签名与安装（免费 Apple ID 可用；需 2FA；可能询问是否吊销旧开发证书）
+xtool auth login        # 模式 1 = 密码 / 模式 0 = API Key（付费）
+```
+
+SDK 默认落在 `~/.swiftpm/swift-sdks/darwin.artifactbundle`，内含
+`Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk`、
+`MacOSX.platform/Developer/SDKs/MacOSX.sdk` 和 `toolset/bin/ld64.lld`。
+
+注意：
+- `xtool auth` 的 anisette 服务偶尔 503（`ani.sidestore.io`），可改用
+  `XTL_OMNISETTE_URL=https://ani.sidestore.app xtool auth login ...`。
+- 免费团队每台设备最多 **3 个侧载 App**（报错 `ApplicationVerificationFailed … code 3892346913`）；先卸载旧测试 App：
+  `xtool uninstall --udid <UDID> --usb <bundle-id>`。
+- 描述文件 7 天过期（重新安装即续期）。`xtool install` 会把 bundle id **改写**为 `XTL-<TEAM>.<原 id>`，启动时用它。
+- Linux 上 `xtool launch` 不可用（不支持 DDI/debugserver），改用 pymobiledevice3：
+  ```bash
+  P=~/ipad-poc/pmd3/bin/pymobiledevice3
+  $P developer dvt launch '<bundle-id>'            # 打印 pid
+  $P developer dvt process-id-for-bundle-id <id>
+  $P developer dvt screenshot shot.png
+  idevicesyslog -u <UDID> | grep -E 'PROBE|SHIM'
+  ```
+
+## 3. `tools-linux/` 环境变量
+
+`tools-linux/toolchain.py` 按上方布局自动发现；也可用环境变量覆盖：
+
+| 变量 | 含义 | 默认 |
+| --- | --- | --- |
+| `DARWIN_ARTIFACTBUNDLE` | 含 `toolset/` 与 `Developer/Platforms/…` 的目录 | `~/.swiftpm/swift-sdks/darwin.artifactbundle` |
+| `IPHONE_SDK` / `MACOS_SDK` | 显式指定 SDK 目录 | 从 bundle 推导 |
+| `SWIFT_BIN` | 含 `clang`、`llvm-nm` 的目录 | `~/ipad-poc/toolchain/swift-6.4.3/usr/bin`、`/opt/swift-6.4.3/usr/bin` 或 `dirname $(which swift)` |
+| `CLANG` / `LLVM_NM` / `LD64_LLD` | 显式工具路径 | 来自 `SWIFT_BIN` / bundle 的 `toolset/bin/ld64.lld` |
+
+链接时**必须**用 SDK bundle 的 `toolset/bin/ld64.lld`（指向 `orig/ld64.lld` 的包装脚本）；Swift 工具链
+自带的 `ld64.lld` 无法读取 Xcode 27 的 `.tbd`（`unknown target arm64e.x1-ios`）。`tools-linux` 使用
+`-Wl,-arch,arm64 -Wl,-platform_version,ios,17.0,27.1`（macOS 二进制用 `macos,14.0,27.3`）。
+
+## 4. 转换应用
+
+```bash
+python3 tools-linux/convert_app.py /path/My.app out/My-ios.app com.example.my --ipa
+```
+
+选项（语义同上游）：`--ipa`、`--exclude PATH`、`--allow-network`、`--no-controller-replay`、
+`--no-metal-hud`、`--trace CLASS.SELECTOR`、`--redirect-app-parent HOME_REL`、`--report-memory-gb N`、
+`--bounded-reservations`、`--keep-original LIB`、`--entitlement KEY`、`--redirect PATH_PART=HOME_REL`。
+上游的 `--profile/--identity/--team` 已去掉，签名交给 xtool。
+
+流程：
+
+1. **布局**：`Contents/` → `out/Mac/Contents`；framework 扁平化到 `out/Frameworks`；主程序移到 bundle 根；丢弃
+   `Contents/Info.plist` 与 `_CodeSignature`。`Info.plist` 由 Mac plist 与 `tools-linux/shim/Info-ios.plist` 合并
+   （加入 `UIApplicationSceneManifest` 与内存/网络/trace 开关）。
+2. **Mach-O**：Python 解析 fat 取 arm64 薄片（无需 `llvm-lipo`）；LIEF 把 `LC_BUILD_VERSION` 改成 iOS 17.0 / SDK 27.1
+   并去除签名；`align_string_pool` 把符号字符串区对齐到 8 字节。
+3. **缺口分析**：解析 iPhoneOS SDK 的 `.tbd`（`gap.py`），用 `lief.MachO.Binary.bindings` 读导入（符号/库/weak），
+   判断哪些库要生成 shim 或重导出（`AudioUnit → AudioToolbox`、`Cocoa → libShim_AppKit`）。
+4. **分类**：ObjC 父类来自 MacOSX SDK 头文件（`objc_classes.py`，`@interface X : Y`）；查不到则按 `NSObject`。
+   函数/数据按命名启发式区分。
+5. **桩与 shim**：为缺失符号生成 ObjC 桩（`resolveInstanceMethod:` 打印 `SHIM MISSING`），加上
+   `tools-linux/shim/overrides/` 手写覆盖；用 clang 21 编成 `libShim_<Name>.dylib`
+   （`-target arm64-apple-ios17.0 -isysroot iPhoneOS.sdk -fobjc-arc`，`-framework Foundation UIKit QuartzCore
+   CoreGraphics Metal GameController`，重导出，外加 `compat.c`）。
+6. **Load commands**：LIEF 改写 dylib 路径（`@rpath/libShim_<Name>.dylib`、iOS 系统路径、扁平 framework 路径），
+   缺 `LC_RPATH @executable_path/Frameworks` 就补上，并重写主程序。
+7. **IPA**：把 `Payload/<App>.app` 打成 `<out>.ipa`（未签名），由 `xtool install` 签名安装。
+
+## 5. 从零构建并运行探针
+
+```bash
+SWIFT_ROOT=$HOME/toolchain/swift-6.4.3 \
+DARWIN_ARTIFACTBUNDLE=$HOME/.swiftpm/swift-sdks/darwin.artifactbundle \
+bash examples/probe-linux/build.sh          # -> examples/probe-linux/out/MacProbe-unsigned.ipa
+
+yes yes | timeout 150 xtool install --udid <UDID> --usb examples/probe-linux/out/MacProbe-unsigned.ipa
+P=~/ipad-poc/pmd3/bin/pymobiledevice3
+$P developer dvt launch 'XTL-<TEAM>.com.example.macprobe'
+$P developer dvt screenshot probe.png
+idevicesyslog -u <UDID> | grep PROBE
+```
+
+预期日志：`PROBE device OK queue OK layer OK`、`PROBE runtime shader OK`、`PROBE pipeline OK`、
+`PROBE window shown OK`；截图是粉色底上的彩色渐变三角形。
+
+## 6. 踩坑记录
+
+- **iOS 27 强制 UIScene**：旧式 `AppDelegate` 窗口启动即崩 `EXC_BREAKPOINT`
+  （`___UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption_block_invoke`）。必须加
+  `UIApplicationSceneManifest` + `SceneDelegate`（见 `examples/hello-uikit/` 与 shim 的 `ShimSceneDelegate`）。
+- **没有 Metal 编译器**：slim SDK 无 `metal`/`metallib`。探针改为用 `newLibraryWithSource:` 在 iPad 上运行时编译
+  MSL（日志 `PROBE runtime shader OK`），或做 clear-only 兜底。
+- **GameController 符号**：编译 AppKit shim 必须加 `-framework GameController`；上游 `probe/build.sh` 没有，
+  会报 `_GCMouseDidConnectNotification` / `_OBJC_CLASS_$_GCController` 未定义。
+- **`compat.c`**：Swift Linux 工具链没有 Darwin compiler-rt；`AppKit_RuntimeHooks.m` 引用的
+  `__isPlatformVersionAtLeast`/`__isOSVersionAtLeast` 由 `tools-linux/shim/compat.c` 提供。注意下划线：C 里的
+  `_isPlatformVersionAtLeast` 生成的符号是 `__isPlatformVersionAtLeast`。
+- **AppKit shim 很精简**：根视图默认黑色；`NSButton`/`NSTextField` 只是桩。UI 验证请用图层（`CATextLayer`、
+  `layer.backgroundColor`）；自绘/自渲染的游戏才是目标。
+- **签名空间**：转换器新增 `LC_RPATH` 时，若原可执行文件 load commands 与首个 section 间只剩很少空隙，
+  xtool 签名会报 `insufficient room to write code signature load command`。编译应用时加
+  `-Wl,-rpath,@executable_path/Frameworks`（转换器就不再追加）或预留足够空间。
+- **xtool 安装卡住**：替换仍在运行的同 id App 时，日志停在 `[Installing] 100%`（实际往往已安装，但命令不返回）。
+  先卸载旧版本，并套 `timeout 150`。
+- **缺 zip**：`convert_app.py` 与示例脚本都用 Python `zipfile` 打包。
+- **anisette 503**：设 `XTL_OMNISETTE_URL=https://ani.sidestore.app`。
+- 最低部署目标 iPadOS 17.0；实测 iPadOS 27.4（build 24D5036h，ProductType iPad17,3）。
+
+## 7. 局限与下一步
+
+- 只验证过小型应用。真实游戏需要你**自有的 arm64 macOS 版本**；Intel-only/32 位、Mono/JIT、DRM/反篡改、
+  商店客户端校验均不在范围内。
+- 免费 Apple ID 只能获取免费 entitlements；`com.apple.developer.kernel.increased-memory-limit` 与扩展地址空间
+  需要付费团队或预置 entitlements（大游戏可能需要）。
+- 从 Steam 获取 macOS 版：`steamcmd +@sSteamCmdForcePlatformType macos +login <账号> +app_update <id>`，或
+  [DepotDownloader](https://github.com/SteamRE/DepotDownloader) `-app <id> -os macos`（需自己的账号登录）。
+  MachPad 不打包、不解密游戏内容。
+- USB 最稳。`xtool --network` 需要带 Wi-Fi 的 `usbmuxd`（如 usbmuxd2）且先做过 USB 配对；Debian 的 usbmuxd 无网络支持。
+- Apple 许可条款限制 Xcode 及其 SDK 只能在 Apple 硬件上使用，Linux 上运行属灰色地带。仅限自有设备/自有正版，不要再分发 IPA。
+
+## 参考
+
+- 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`
+- xtool：<https://github.com/xtool-org/xtool>；Linux 安装：<https://xtool.sh/documentation/xtooldocs/installation-linux>
+- Playport 的 Linux-only 构建说明：<https://github.com/playportdev/playport/blob/main/docs/decisions/0002-linux-only-build.md>
+- pymobiledevice3：<https://github.com/doronz88/pymobiledevice3>
+- LIEF：<https://lief.re/>

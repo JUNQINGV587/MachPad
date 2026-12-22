@@ -10,3 +10,23 @@ DerivedData/
 dd/
 build/
 *.xcodeproj/
+
+# --- MachPad local artifacts ---
+*.xip
+sdk-install.log
+controller-support.json
+steam-library*.json
+steam-library*.txt
+steam_qr_latest.png
+games/*-mac/
+hello/
+hello2/
+mini-test/
+probe/probe-build/
+probe/*_screenshot_*.png
+examples/probe-linux/out/
+probe/AppKit.m
+probe/Info-ios.plist
+probe/build_probe.sh
+probe/macho_patch.py
+probe/main.m
