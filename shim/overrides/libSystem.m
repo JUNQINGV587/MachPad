@@ -1,28 +1,201 @@
 // libSystem on iOS: path redirects, case-insensitive paths, crash-site logging.
 #import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <dispatch/dispatch.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <dirent.h>
+#import <errno.h>
 #import <fcntl.h>
+#import <pthread.h>
 #import <stdarg.h>
 #import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
 #import <sys/stat.h>
 #import <signal.h>
 #import <objc/runtime.h>
 #import <sys/ucontext.h>
 #import <unistd.h>
 
+static void *RealLibc(const char *name) {
+    static void *h;
+    if (!h) h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
+    return dlsym(h, name);
+}
+
+// MARK: Shim config, read once from the app's Info.plist (the converter writes SHIMMacRoot /
+// SHIMPathRedirects / SHIMAppParentRedirect / SHIMReportedMemoryGB there).
+//
+// The redirect chain below runs from stat/open/access during dyld initialization, and
+// NSBundle.mainBundle initialization itself calls stat -- so anything that touches NSBundle
+// here re-enters the same os_unfair_lock and aborts the process (Abort Cause 259, recursive
+// lock). Everything in this section is pure C + CoreFoundation + the real libc (via RealLibc);
+// it never calls NSBundle/NSString and never any symbol this shim exports.
+typedef struct { const char *key, *value; } ShimRedirect;
+
+static struct {
+    const char *macRoot;            // SHIMMacRoot
+    const char *appParentRedirect;  // SHIMAppParentRedirect
+    ShimRedirect *redirects;        // SHIMPathRedirects (string -> string)
+    size_t redirectCount;
+    double reportedMemoryGB;        // SHIMReportedMemoryGB (0 when absent)
+} gShimCfg;
+
+static _Thread_local int gShimCfgLoading;  // same-thread re-entry guard (never recurses)
+static dispatch_once_t gShimCfgOnce;
+
+// Read a whole file with the real libc (never the shim's open/stat).
+static char *SlurpFile(const char *path) {
+    int (*realOpen)(const char *, int, ...) = RealLibc("open");
+    int (*realClose)(int) = RealLibc("close");
+    int (*realFstat)(int, struct stat *) = RealLibc("fstat");
+    ssize_t (*realRead)(int, void *, size_t) = RealLibc("read");
+    if (!realOpen || !realClose || !realFstat || !realRead) return NULL;
+    int fd = realOpen(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (realFstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > (16 << 20)) {
+        realClose(fd);
+        return NULL;
+    }
+    size_t cap = (size_t)st.st_size + 1;
+    char *buf = malloc(cap);
+    if (!buf) { realClose(fd); return NULL; }
+    size_t got = 0;
+    while (got + 1 < cap) {
+        ssize_t n = realRead(fd, buf + got, cap - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    realClose(fd);
+    buf[got] = '\0';
+    return buf;
+}
+
+// Copy a CFString into process-lifetime malloc'd storage; NULL for non-strings.
+static const char *PlistCopyString(CFTypeRef v) {
+    if (!v || CFGetTypeID(v) != CFStringGetTypeID()) return NULL;
+    CFStringRef s = (CFStringRef)v;
+    CFIndex maxB = CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8) + 1;
+    char *buf = malloc((size_t)maxB);
+    if (!buf) return NULL;
+    if (!CFStringGetCString(s, buf, maxB, kCFStringEncodingUTF8)) { free(buf); return NULL; }
+    return buf;
+}
+
+static const char *PlistString(CFDictionaryRef dict, const char *key) {
+    CFStringRef k = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
+    if (!k) return NULL;
+    const char *v = PlistCopyString(CFDictionaryGetValue(dict, k));
+    CFRelease(k);
+    return v;
+}
+
+static CFStringRef PlistKey(const char *key) {
+    return CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
+}
+
+static void ParseShimConfig(void) {
+    // The converted binary sits at the bundle root: <bundle>/<exe>; Info.plist sits beside it.
+    char exe[PATH_MAX];
+    uint32_t n = sizeof exe;
+    int (*realNSGEP)(char *, uint32_t *) = RealLibc("_NSGetExecutablePath");
+    if (!realNSGEP || realNSGEP(exe, &n) != 0) return;
+    char bundle[PATH_MAX];
+    strlcpy(bundle, exe, sizeof bundle);
+    char *slash = strrchr(bundle, '/');
+    if (!slash) return;
+    if (slash == bundle) bundle[1] = '\0'; else *slash = '\0';   // dirname(exe)
+    char plistPath[PATH_MAX];
+    snprintf(plistPath, sizeof plistPath, "%s/Info.plist", bundle);
+    char *bytes = SlurpFile(plistPath);
+    if (!bytes) return;
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)bytes, (CFIndex)strlen(bytes));
+    free(bytes);
+    if (!data) return;
+    CFPropertyListRef pl = CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListImmutable, NULL, NULL);
+    CFRelease(data);
+    if (!pl) return;
+    if (CFGetTypeID(pl) != CFDictionaryGetTypeID()) { CFRelease(pl); return; }
+    CFDictionaryRef dict = (CFDictionaryRef)pl;
+    gShimCfg.macRoot = PlistString(dict, "SHIMMacRoot");
+    gShimCfg.appParentRedirect = PlistString(dict, "SHIMAppParentRedirect");
+    CFStringRef redKey = PlistKey("SHIMPathRedirects");
+    CFTypeRef red = redKey ? CFDictionaryGetValue(dict, redKey) : NULL;
+    if (redKey) CFRelease(redKey);
+    if (red && CFGetTypeID(red) == CFDictionaryGetTypeID()) {
+        CFDictionaryRef rd = (CFDictionaryRef)red;
+        CFIndex cnt = CFDictionaryGetCount(rd);
+        if (cnt > 0) {
+            const void **keys = calloc((size_t)cnt, sizeof(void *));
+            const void **vals = calloc((size_t)cnt, sizeof(void *));
+            gShimCfg.redirects = calloc((size_t)cnt, sizeof(ShimRedirect));
+            if (keys && vals && gShimCfg.redirects) {
+                CFDictionaryGetKeysAndValues(rd, keys, vals);
+                size_t k = 0;
+                for (CFIndex i = 0; i < cnt; i++) {
+                    const char *ck = PlistCopyString((CFTypeRef)keys[i]);
+                    const char *cv = PlistCopyString((CFTypeRef)vals[i]);
+                    if (ck && cv) { gShimCfg.redirects[k].key = ck; gShimCfg.redirects[k].value = cv; k++; }
+                    else { free((void *)ck); free((void *)cv); }
+                }
+                gShimCfg.redirectCount = k;
+            }
+            free(keys); free(vals);
+        }
+    }
+    CFStringRef memKey = PlistKey("SHIMReportedMemoryGB");
+    CFTypeRef mem = memKey ? CFDictionaryGetValue(dict, memKey) : NULL;
+    if (memKey) CFRelease(memKey);
+    if (mem && CFGetTypeID(mem) == CFNumberGetTypeID()) {
+        double d = 0;
+        if (CFNumberGetValue((CFNumberRef)mem, kCFNumberDoubleType, &d) && d > 0) gShimCfg.reportedMemoryGB = d;
+    }
+    CFRelease(pl);
+}
+
+// Load the config once. Safe from anywhere, including dyld initialization; a same-thread
+// re-entry (which cannot happen now that nothing here touches Foundation) keeps the empty
+// config instead of recursing or deadlocking.
+static void ShimConfigLoad(void) {
+    if (gShimCfgLoading) return;
+    gShimCfgLoading = 1;
+    dispatch_once(&gShimCfgOnce, ^{ ParseShimConfig(); });
+    gShimCfgLoading = 0;
+}
+
+// MARK: Home directory (the app's data container). NSHomeDirectory() == $HOME for iOS app
+// processes; read it with pure C so the redirect chain never calls Foundation. Cached once.
+static const char *ShimHome(void) {
+    static char home[PATH_MAX];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *h = getenv("HOME");
+        if (!h || !*h) {
+            // Fallback when HOME is unset: launchd also exports TMPDIR=<container>/tmp for
+            // app processes, so recover the container from it; /var/mobile is the last resort
+            // (a real directory, but the sandbox blocks writes outside the container).
+            static char tmpHome[PATH_MAX];
+            const char *t = getenv("TMPDIR");
+            size_t tn = t ? strlen(t) : 0;
+            if (t && tn > 4 && !strcmp(t + tn - 4, "/tmp")) {
+                strlcpy(tmpHome, t, sizeof tmpHome);
+                tmpHome[tn - 4] = '\0';
+                h = tmpHome;
+            } else {
+                h = "/var/mobile";
+            }
+        }
+        strlcpy(home, h, sizeof home);
+    });
+    return home;
+}
+
 // MARK: Path redirects (Info.plist SHIMPathRedirects: {"/Resources/Packages": "Documents/packages"})
 // Big game data lives in the app's Documents (pushed once, survives reinstalls) instead of
 // the bundle. Any path containing a key (case-insensitive) is rewritten from that point to
 // <home>/<value>. Covers the libc file calls Mac games use.
-
-static NSDictionary<NSString *, NSString *> *Redirects(void) {
-    static NSDictionary *r;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ r = NSBundle.mainBundle.infoDictionary[@"SHIMPathRedirects"] ?: @{}; });
-    return r;
-}
 
 static const char *FixCase(const char *path, char *buf, size_t size);
 
@@ -42,42 +215,51 @@ static const char *Redirect(const char *path, char *buf, size_t size) {
 static const char *AppParentRedirect(const char *path, char *buf, size_t size) {
     static char parent[PATH_MAX], privParent[PATH_MAX], app[NAME_MAX + 1];
     static size_t parentLen, privLen;
-    static NSString *target;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        target = NSBundle.mainBundle.infoDictionary[@"SHIMAppParentRedirect"];
+        ShimConfigLoad();
+        if (!gShimCfg.appParentRedirect) return;
         char exe[PATH_MAX]; uint32_t n = sizeof exe;
-        if (!target || _NSGetExecutablePath(exe, &n)) return;
-        NSString *appPath = @(exe).stringByDeletingLastPathComponent;            // .../<UUID>/X.app
-        strlcpy(app, appPath.lastPathComponent.fileSystemRepresentation, sizeof app);
-        strlcpy(parent, appPath.stringByDeletingLastPathComponent.fileSystemRepresentation, sizeof parent);
+        int (*realNSGEP)(char *, uint32_t *) = RealLibc("_NSGetExecutablePath");
+        if (!realNSGEP || realNSGEP(exe, &n)) return;
+        char bundle[PATH_MAX];                                   // .../<UUID>/X.app
+        strlcpy(bundle, exe, sizeof bundle);
+        char *slash = strrchr(bundle, '/');
+        if (!slash) return;
+        if (slash == bundle) bundle[1] = '\0'; else *slash = '\0';   // dirname(exe)
+        const char *dot = strrchr(bundle, '/');                  // the .app directory name
+        strlcpy(app, dot ? dot + 1 : bundle, sizeof app);
+        slash = strrchr(bundle, '/');
+        if (!slash) return;                                      // bundle at the filesystem root
+        if (slash == bundle) bundle[1] = '\0'; else *slash = '\0';   // dirname(bundle)
+        strlcpy(parent, bundle, sizeof parent);
         if (!strncmp(parent, "/private/", 9)) strlcpy(privParent, parent + 8, sizeof privParent);
         else snprintf(privParent, sizeof privParent, "/private%s", parent);
         parentLen = strlen(parent); privLen = strlen(privParent);
     });
-    if (!target || !parentLen || !path) return path;
+    if (!parentLen || !path) return path;
     const char *rest = NULL;
     if (!strncmp(path, parent, parentLen) && path[parentLen] == '/') rest = path + parentLen + 1;
     else if (!strncmp(path, privParent, privLen) && path[privLen] == '/') rest = path + privLen + 1;
     if (!rest || (!strncmp(rest, app, strlen(app)) && (rest[strlen(app)] == '/' || !rest[strlen(app)]))) return path;
-    snprintf(buf, size, "%s/%s/%s", NSHomeDirectory().fileSystemRepresentation, target.UTF8String, rest);
+    snprintf(buf, size, "%s/%s/%s", ShimHome(), gShimCfg.appParentRedirect, rest);
     return buf;
 }
 
 static const char *RedirectOnly(const char *path, char *buf, size_t size) {
     const char *a = AppParentRedirect(path, buf, size);
     if (a != path) return a;
-    if (!path || !Redirects().count) return path;
-    for (NSString *key in Redirects()) {
-        const char *hit = strcasestr(path, key.UTF8String);
+    ShimConfigLoad();
+    if (!path || gShimCfg.redirectCount == 0) return path;
+    for (size_t i = 0; i < gShimCfg.redirectCount; i++) {
+        const ShimRedirect *r = &gShimCfg.redirects[i];
+        const char *hit = strcasestr(path, r->key);
         if (!hit) continue;
-        snprintf(buf, size, "%s/%s%s", NSHomeDirectory().fileSystemRepresentation, Redirects()[key].UTF8String, hit + key.length);
+        snprintf(buf, size, "%s/%s%s", ShimHome(), r->value, hit + strlen(r->key));
         return buf;
     }
     return path;
 }
-
-static void *RealLibc(const char *name);
 
 // Mac file systems ignore case and Mac games rely on it (Crimson Desert lowercases its whole
 // save path). For paths inside the app container, match each component case-insensitively
@@ -87,7 +269,7 @@ static const char *FixCase(const char *path, char *buf, size_t size) {
     static size_t homeLen, privLen;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        strlcpy(home, NSHomeDirectory().fileSystemRepresentation, sizeof home);  // /private/var/mobile/... or /var/...
+        strlcpy(home, ShimHome(), sizeof home);  // /private/var/mobile/... or /var/...
         if (!strncmp(home, "/private/", 9)) strlcpy(privHome, home + 8, sizeof privHome);       // /var/...
         else snprintf(privHome, sizeof privHome, "/private%s", home);
         homeLen = strlen(home); privLen = strlen(privHome);
@@ -127,28 +309,37 @@ static const char *FixCase(const char *path, char *buf, size_t size) {
     return buf;
 }
 
-static void *RealLibc(const char *name) {
-    static void *h;
-    if (!h) h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
-    return dlsym(h, name);
-}
-
 #define REAL(ret, name, ...) static ret (*real)(__VA_ARGS__); if (!real) real = RealLibc(name)
 
 // First 40 distinct paths the app looks for and doesn't find (where does it expect its data?).
+// Pure C + write(2): this runs from stat/open/access during dyld initialization, where
+// NSLog/NSMutableSet are not usable (they would re-enter the very locks that abort startup).
 static void LogMissing(const char *call, const char *path, int r) {
-    if (r != -1 || errno != ENOENT || !path) return;
-    static NSMutableSet *seen; static int n;
-    @synchronized (NSNull.null) {
-        if (n >= 40) return;
-        if (!seen) seen = [NSMutableSet new];
-        NSString *k = @(path);
-        if ([seen containsObject:k]) return;
-        [seen addObject:k]; n++;
+    int saved = errno;                                      // save before anything can clobber errno
+    if (r != -1 || saved != ENOENT || !path) return;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static char *seen[40];
+    static int n;
+    int fresh = 0;
+    pthread_mutex_lock(&lock);
+    if (n < 40) {
+        int dup = 0;
+        for (int i = 0; i < n; i++) if (!strcmp(seen[i], path)) { dup = 1; break; }
+        if (!dup) {
+            size_t len = strlen(path) + 1;                  // process-lifetime cache, never freed
+            char *copy = malloc(len);
+            if (copy) { memcpy(copy, path, len); seen[n++] = copy; fresh = 1; }
+        }
     }
-    int e = errno;
-    NSLog(@"SHIM missing file (%s): %s", call, path);
-    errno = e;
+    pthread_mutex_unlock(&lock);
+    if (!fresh) return;
+    char line[512];
+    int len = snprintf(line, sizeof line, "SHIM missing file (%s): %s\n", call, path);
+    if (len > 0) {
+        if (len > (int)sizeof line) len = (int)sizeof line;
+        write(2, line, (size_t)len);
+    }
+    errno = saved;
 }
 #define EXPORT __attribute__((visibility("default")))
 
@@ -187,13 +378,24 @@ EXPORT int _NSGetExecutablePath(char *out, uint32_t *size) {
     REAL(int, "_NSGetExecutablePath", char *, uint32_t *);
     char exe[PATH_MAX]; uint32_t n = sizeof exe;
     if (real(exe, &n) != 0) return real(out, size);
-    NSString *root = NSBundle.mainBundle.infoDictionary[@"SHIMMacRoot"];
-    NSString *path = @(exe);
-    if (root) path = [NSString stringWithFormat:@"%@/%@/Contents/MacOS/%@",
-                      path.stringByDeletingLastPathComponent, root, path.lastPathComponent];
-    const char *c = path.fileSystemRepresentation;
-    if (strlen(c) + 1 > *size) { *size = (uint32_t)strlen(c) + 1; return -1; }
-    strlcpy(out, c, *size);
+    ShimConfigLoad();
+    char path[PATH_MAX];
+    const char *root = gShimCfg.macRoot;
+    if (!root) {
+        strlcpy(path, exe, sizeof path);
+    } else {
+        char dir[PATH_MAX];                                   // the bundle root
+        strlcpy(dir, exe, sizeof dir);
+        char *slash = strrchr(dir, '/');
+        if (!slash) dir[0] = '\0';
+        else if (slash == dir) dir[1] = '\0';
+        else *slash = '\0';
+        const char *name = strrchr(exe, '/');
+        name = name ? name + 1 : exe;
+        snprintf(path, sizeof path, "%s/%s/Contents/MacOS/%s", dir, root, name);
+    }
+    if (strlen(path) + 1 > *size) { *size = (uint32_t)(strlen(path) + 1); return -1; }
+    strlcpy(out, path, *size);
     return 0;
 }
 // Foundation's chdir doesn't come through the export above (No Man's Sky: changeCurrentDirectoryPath:
@@ -228,8 +430,8 @@ char *shim_realpath(const char *path, char *out) {
 uint64_t ShimReportedMemory(void) {
     static uint64_t v = UINT64_MAX;
     if (v == UINT64_MAX) {
-        NSNumber *gb = NSBundle.mainBundle.infoDictionary[@"SHIMReportedMemoryGB"];
-        v = gb ? (uint64_t)(gb.doubleValue * 1073741824.0) : 0;
+        ShimConfigLoad();
+        v = (uint64_t)(gShimCfg.reportedMemoryGB * 1073741824.0);
     }
     return v;
 }
