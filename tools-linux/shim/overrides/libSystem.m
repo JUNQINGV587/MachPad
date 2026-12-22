@@ -3,6 +3,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <dispatch/dispatch.h>
 #import <dlfcn.h>
+#import <copyfile.h>
 #import <mach-o/dyld.h>
 #import <dirent.h>
 #import <errno.h>
@@ -13,6 +14,7 @@
 #import <stdlib.h>
 #import <string.h>
 #import <sys/stat.h>
+#import <sys/mount.h>
 #import <signal.h>
 #import <objc/runtime.h>
 #import <sys/ucontext.h>
@@ -40,6 +42,7 @@ static struct {
     ShimRedirect *redirects;        // SHIMPathRedirects (string -> string)
     size_t redirectCount;
     double reportedMemoryGB;        // SHIMReportedMemoryGB (0 when absent)
+    const char *migrate;            // SHIMMigrateResources ("<srcRel>=<dstRel>", NULL when absent)
 } gShimCfg;
 
 static _Thread_local int gShimCfgLoading;  // same-thread re-entry guard (never recurses)
@@ -121,6 +124,7 @@ static void ParseShimConfig(void) {
     CFDictionaryRef dict = (CFDictionaryRef)pl;
     gShimCfg.macRoot = PlistString(dict, "SHIMMacRoot");
     gShimCfg.appParentRedirect = PlistString(dict, "SHIMAppParentRedirect");
+    gShimCfg.migrate = PlistString(dict, "SHIMMigrateResources");
     CFStringRef redKey = PlistKey("SHIMPathRedirects");
     CFTypeRef red = redKey ? CFDictionaryGetValue(dict, redKey) : NULL;
     if (redKey) CFRelease(redKey);
@@ -190,6 +194,214 @@ static const char *ShimHome(void) {
         strlcpy(home, h, sizeof home);
     });
     return home;
+}
+
+// MARK: One-shot resource migration (Info.plist SHIMMigrateResources, "<srcRel>=<dstRel>").
+// A full install keeps its game data inside the (read-only) app bundle, which every reinstall
+// replaces; a later "small IPA" points the game at the same data under Documents instead. On
+// first launch copy <bundle-root>/<srcRel> to <home>/<dstRel> so the data survives reinstalls.
+// A sibling marker file <dst>.shim_migrated records that the copy happened; later launches skip.
+//
+// The copy can be tens of GB, far too slow to do inline: the constructor below only validates
+// the config and spawns a detached thread, everything happens there. Pure C + real libc
+// (RealLibc) + write(2) -- never Foundation/NSLog and never this file's own redirecting
+// open/stat/access/unlink/rmdir/opendir/mkdir/rename exports.
+
+#define SHIM_MIGRATE_MARKER ".shim_migrated"
+
+// stderr log line (snprintf + write). Only the migration thread logs here; no lock needed.
+__attribute__((format(printf, 1, 2)))
+static void ShimMigrateLog(const char *fmt, ...) {
+    char line[2304];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        if (n > (int)sizeof line) n = (int)sizeof line;
+        write(2, line, (size_t)n);
+    }
+}
+
+// Recursive delete with the real libc (the shim's opendir/unlink/rmdir exports redirect).
+static int ShimMigrateRmrf(const char *path) {
+    static int (*realStat)(const char *, struct stat *);
+    static int (*realUnlink)(const char *);
+    static int (*realRmdir)(const char *);
+    static DIR *(*realOpendir)(const char *);
+    static struct dirent *(*realReaddir)(DIR *);
+    static void (*realClosedir)(DIR *);
+    if (!realStat) {
+        realStat = RealLibc("stat");
+        realUnlink = RealLibc("unlink");
+        realRmdir = RealLibc("rmdir");
+        realOpendir = RealLibc("opendir");
+        realReaddir = RealLibc("readdir");
+        realClosedir = RealLibc("closedir");
+    }
+    if (!realStat || !realUnlink || !realRmdir || !realOpendir || !realReaddir || !realClosedir) return -1;
+    struct stat st;
+    if (realStat(path, &st) != 0) return 0;                        // already gone
+    if (!S_ISDIR(st.st_mode)) return realUnlink(path) == 0 ? 0 : -1;
+    DIR *d = realOpendir(path);
+    if (!d) return -1;
+    int rc = 0;
+    struct dirent *e;
+    while ((e = realReaddir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char child[PATH_MAX];
+        snprintf(child, sizeof child, "%s/%s", path, e->d_name);
+        if (ShimMigrateRmrf(child) != 0) rc = -1;
+    }
+    realClosedir(d);
+    if (realRmdir(path) != 0) rc = -1;
+    return rc;
+}
+
+// Create a directory and missing parents with the real mkdir (EEXIST is fine).
+static void ShimMigrateMkdirp(const char *path) {
+    int (*realMkdir)(const char *, mode_t) = RealLibc("mkdir");
+    if (!realMkdir || !path || !*path) return;
+    char buf[PATH_MAX];
+    strlcpy(buf, path, sizeof buf);
+    for (char *p = buf + 1; *p; p++)
+        if (*p == '/') { *p = '\0'; realMkdir(buf, 0755); *p = '/'; }
+    realMkdir(buf, 0755);
+}
+
+// Log the free space of the filesystem holding dst, walking up until an existing ancestor
+// answers (dst itself usually does not exist yet). Best effort: no statfs symbol, just skip.
+static void ShimMigrateLogFree(const char *dst) {
+    int (*realStatfs)(const char *, struct statfs *) = RealLibc("statfs");
+    if (!realStatfs) return;
+    char probe[PATH_MAX];
+    strlcpy(probe, dst, sizeof probe);
+    for (;;) {
+        struct statfs sb;
+        if (realStatfs(probe, &sb) == 0) {
+            unsigned long long freeBytes = (unsigned long long)sb.f_bavail * (unsigned long long)sb.f_bsize;
+            ShimMigrateLog("SHIM migrate FREE %llu\n", freeBytes);
+            return;
+        }
+        char *slash = strrchr(probe, '/');
+        if (!slash || slash == probe) return;
+        *slash = '\0';
+    }
+}
+
+// The whole migration, off the launch path. arg = the SHIMMigrateResources value (config
+// storage lives for the whole process). Every file operation goes through RealLibc.
+static void *ShimMigrateThread(void *arg) {
+    const char *spec = (const char *)arg;
+    ShimConfigLoad();
+    if (!spec) return NULL;
+    // "<srcRel>=<dstRel>": split on the first '=' only; both halves must be non-empty.
+    const char *eq = strchr(spec, '=');
+    if (!eq || eq == spec || eq[1] == '\0') return NULL;
+    size_t srcLen = (size_t)(eq - spec);
+    const char *dstRel = eq + 1;
+    if (srcLen >= PATH_MAX) return NULL;
+    char srcRel[PATH_MAX];
+    memcpy(srcRel, spec, srcLen);
+    srcRel[srcLen] = '\0';
+
+    // The real app bundle root: dirname of the real executable path, like ParseShimConfig.
+    char exe[PATH_MAX];
+    uint32_t n = sizeof exe;
+    int (*realNSGEP)(char *, uint32_t *) = RealLibc("_NSGetExecutablePath");
+    if (!realNSGEP || realNSGEP(exe, &n) != 0) return NULL;
+    char bundle[PATH_MAX];
+    strlcpy(bundle, exe, sizeof bundle);
+    char *slash = strrchr(bundle, '/');
+    if (!slash) return NULL;
+    if (slash == bundle) bundle[1] = '\0'; else *slash = '\0';   // dirname(exe)
+
+    char src[PATH_MAX], dst[PATH_MAX];
+    if (snprintf(src, sizeof src, "%s/%s", bundle, srcRel) >= (int)sizeof src) return NULL;
+    if (snprintf(dst, sizeof dst, "%s/%s", ShimHome(), dstRel) >= (int)sizeof dst) return NULL;
+    char marker[PATH_MAX + sizeof SHIM_MIGRATE_MARKER];
+    if (snprintf(marker, sizeof marker, "%s%s", dst, SHIM_MIGRATE_MARKER) >= (int)sizeof marker) return NULL;
+    char tmp[PATH_MAX + 32];
+    if (snprintf(tmp, sizeof tmp, "%s.shimtmp-%d", dst, (int)getpid()) >= (int)sizeof tmp) return NULL;
+
+    int (*realAccess)(const char *, int) = RealLibc("access");
+    int (*realOpen)(const char *, int, ...) = RealLibc("open");
+    int (*realClose)(int) = RealLibc("close");
+    int (*realRename)(const char *, const char *) = RealLibc("rename");
+    int (*realCopyfile)(const char *, const char *, copyfile_state_t, copyfile_flags_t) = RealLibc("copyfile");
+    if (!realAccess || !realOpen || !realClose || !realRename || !realCopyfile) {
+        ShimMigrateLog("SHIM migrate FAIL init\n");
+        return NULL;
+    }
+
+    ShimMigrateLog("SHIM migrate start pid=%d %s -> %s\n", (int)getpid(), src, dst);
+    if (realAccess(marker, F_OK) == 0) {                          // migrated on an earlier launch
+        ShimMigrateLog("SHIM migrate skip marker\n");
+        return NULL;
+    }
+    if (realAccess(src, F_OK) != 0) {
+        ShimMigrateLog("SHIM migrate skip no src\n");
+        return NULL;
+    }
+    // dst is migration-managed: drop a stale copy (present without a marker) before re-copying.
+    if (realAccess(dst, F_OK) == 0 && ShimMigrateRmrf(dst) != 0) {
+        ShimMigrateLog("SHIM migrate FAIL rmtree errno=%d\n", errno);
+        return NULL;
+    }
+    // Drop a leftover temp dir from an earlier run that was killed mid-copy.
+    if (realAccess(tmp, F_OK) == 0 && ShimMigrateRmrf(tmp) != 0) {
+        ShimMigrateLog("SHIM migrate FAIL rmtmp errno=%d\n", errno);
+        return NULL;
+    }
+    // copyfile may not create missing parents; make sure dst's directory exists.
+    char dir[PATH_MAX];
+    strlcpy(dir, dst, sizeof dir);
+    char *dslash = strrchr(dir, '/');
+    if (dslash && dslash != dir) *dslash = '\0';
+    if (dir[0]) ShimMigrateMkdirp(dir);
+
+    ShimMigrateLogFree(dst);
+    int r = realCopyfile(src, tmp, NULL, COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE);
+    if (r != 0) {
+        ShimMigrateLog("SHIM migrate FAIL copy errno=%d\n", errno);
+        ShimMigrateRmrf(tmp);
+        return NULL;
+    }
+    // Atomic publish: tmp and dst share a parent, so rename() cannot cross filesystems.
+    if (realRename(tmp, dst) != 0) {
+        ShimMigrateLog("SHIM migrate FAIL rename errno=%d\n", errno);
+        ShimMigrateRmrf(tmp);
+        return NULL;
+    }
+    int fd = realOpen(marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        // Data is migrated but unmarked; the next launch would re-copy. Log and carry on.
+        ShimMigrateLog("SHIM migrate FAIL marker errno=%d\n", errno);
+    } else {
+        ssize_t (*realWrite)(int, const void *, size_t) = RealLibc("write");
+        if (realWrite) realWrite(fd, "1", 1);
+        realClose(fd);
+    }
+    ShimMigrateLog("SHIM migrate ok %s\n", dst);
+    return NULL;
+}
+
+// Launch the migration off the startup path (the copy can be tens of GB and would trip the
+// iOS launch watchdog). Invalid configs (no '=', or an empty side) are silently no-ops.
+__attribute__((constructor))
+static void ShimMigrateResources(void) {
+    ShimConfigLoad();
+    const char *spec = gShimCfg.migrate;
+    if (!spec || !*spec) return;
+    const char *eq = strchr(spec, '=');
+    if (!eq || eq == spec || eq[1] == '\0') return;
+    pthread_attr_t attr;
+    pthread_t th;
+    if (pthread_attr_init(&attr) != 0) return;
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &attr, ShimMigrateThread, (void *)spec);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) ShimMigrateLog("SHIM migrate FAIL thread errno=%d\n", rc);
 }
 
 // MARK: Path redirects (Info.plist SHIMPathRedirects: {"/Resources/Packages": "Documents/packages"})
