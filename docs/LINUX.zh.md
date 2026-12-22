@@ -93,7 +93,7 @@ python3 tools-linux/convert_app.py /path/My.app out/My-ios.app com.example.my --
    `Contents/Info.plist` 与 `_CodeSignature`。`Info.plist` 由 Mac plist 与 `tools-linux/shim/Info-ios.plist` 合并
    （加入 `UIApplicationSceneManifest` 与内存/网络/trace 开关）。
 2. **Mach-O**：Python 解析 fat 取 arm64 薄片（无需 `llvm-lipo`）；LIEF 把 `LC_BUILD_VERSION` 改成 iOS 17.0 / SDK 27.1
-   并去除签名；`align_string_pool` 把符号字符串区对齐到 8 字节。
+   并去除签名。
 3. **缺口分析**：解析 iPhoneOS SDK 的 `.tbd`（`gap.py`），用 `lief.MachO.Binary.bindings` 读导入（符号/库/weak），
    判断哪些库要生成 shim 或重导出（`AudioUnit → AudioToolbox`、`Cocoa → libShim_AppKit`）。
 4. **分类**：ObjC 父类来自 MacOSX SDK 头文件（`objc_classes.py`，`@interface X : Y`）；查不到则按 `NSObject`。
@@ -103,8 +103,12 @@ python3 tools-linux/convert_app.py /path/My.app out/My-ios.app com.example.my --
    （`-target arm64-apple-ios17.0 -isysroot iPhoneOS.sdk -fobjc-arc`，`-framework Foundation UIKit QuartzCore
    CoreGraphics Metal GameController`，重导出，外加 `compat.c`）。
 6. **Load commands**：LIEF 改写 dylib 路径（`@rpath/libShim_<Name>.dylib`、iOS 系统路径、扁平 framework 路径），
-   缺 `LC_RPATH @executable_path/Frameworks` 就补上，并重写主程序。
-7. **IPA**：把 `Payload/<App>.app` 打成 `<out>.ipa`（未签名），由 `xtool install` 签名安装。
+   缺 `LC_RPATH @executable_path/Frameworks` 就补上，并重写主程序。LIEF 重建 `__LINKEDIT` 后可能让
+   `LC_SYMTAB.stroff` 不再对齐，所以这一步写完后再调用 `align_string_pool`（当字符串区位于文件末尾时，
+   它会把未签名的文件补长 0-7 字节并更新 `__LINKEDIT`）。
+7. **IPA**：把 `Payload/<App>.app` 打成 `<out>.ipa`（未签名），由 `xtool install` 签名安装。打包前转换器
+   会把 Mac 的 `.icns`（`CFBundleIconFile` / `CFBundleIconName`）转成 15 张 PNG 放到 bundle 根目录，并写
+   `CFBundleIcons` / `CFBundleIcons~ipad`（转换器所用 Python 需有 Pillow；没有也能装，但图标是空白）。
 
 ## 5. 从零构建并运行探针
 
@@ -140,6 +144,16 @@ idevicesyslog -u <UDID> | grep PROBE
 - **签名空间**：转换器新增 `LC_RPATH` 时，若原可执行文件 load commands 与首个 section 间只剩很少空隙，
   xtool 签名会报 `insufficient room to write code signature load command`。编译应用时加
   `-Wl,-rpath,@executable_path/Frameworks`（转换器就不再追加）或预留足够空间。
+- **`dyld: mis-aligned LINKEDIT string pool`**：LIEF 重写后 `LC_SYMTAB.stroff` 可能不是 8 的倍数（文明 VII
+  的主程序、`libMediaDecoders.Mac.dylib`、`libsteam_api.dylib` 都出现过）。转换器现在在 LIEF 写回后重新
+  对齐；旧版转换出的 App 可在重签前对所有 Mach-O 调用 `macho.align_string_pool`。
+- **超大 IPA 撑爆 xtool 内存**：`xtool install` 的上传器（`IPAUploader.upload`）用 `Data(contentsOf:)`
+  把整份签名 IPA 读进内存。30+ GB 的游戏即使在 16 GB 机器上也会在 `Connecting` 阶段报
+  `Cannot allocate memory`。文明 VII 的绕法：在 `xtool install` 签名/打包期间，把
+  `~/.cache/xtool/pid-*/dir-staging-*/staging/app.ipa` 硬链接出来（命令退出时会删掉），再用
+  `pymobiledevice3 apps install --streaming <signed.ipa>` 安装（按 zip 条目流式传输；31 GB 经 USB 约 21 分钟）。
+- **长任务要能扛住 SSH 断开**：`setsid`/`nohup` 仍属于 logind 会话作用域，SSH 一断就被杀。在 Bazzite 上
+  用 `systemd-run --user --unit=... --collect --property=StandardOutput=append:...`（或 tmux/screen）。
 - **xtool 安装卡住**：替换仍在运行的同 id App 时，日志停在 `[Installing] 100%`（实际往往已安装，但命令不返回）。
   先卸载旧版本，并套 `timeout 150`。
 - **缺 zip**：`convert_app.py` 与示例脚本都用 Python `zipfile` 打包。

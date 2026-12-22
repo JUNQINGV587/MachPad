@@ -213,6 +213,51 @@ def pack_ipa(out, ipa_path):
     return ipa_path
 
 
+def install_icons(mac_plist, plist, out, contents):
+    """Convert the Mac .icns to iOS PNG icons at the bundle root and declare CFBundleIcons."""
+    for k in ("CFBundleIconFile", "CFBundleIconName", "CFBundleIconFiles", "CFBundleIcons", "CFBundleIcons~ipad"):
+        plist.pop(k, None)
+    icon_name = mac_plist.get("CFBundleIconFile") or mac_plist.get("CFBundleIconName") or ""
+    if isinstance(icon_name, str) and icon_name:
+        icon_name = icon_name[:-5] if icon_name.lower().endswith(".icns") else icon_name
+    cands = []
+    if icon_name:
+        cands.append(os.path.join(contents, "Resources", icon_name + ".icns"))
+    cands.append(os.path.join(contents, "Resources", "AppIcon.icns"))
+    icns = next((p for p in cands if os.path.isfile(p)), None)
+    if not icns:
+        return
+    try:
+        from PIL import Image
+    except ImportError as e:
+        print(f"warning: Pillow is required to convert {os.path.basename(icns)}: {e}")
+        return
+    try:
+        im = Image.open(icns).convert("RGBA")
+    except Exception as e:
+        print(f"warning: cannot read {icns}: {e}")
+        return
+    base = "AppIcon"
+    sizes = {
+        "20x20@2x": 40, "20x20@3x": 60,
+        "29x29@2x": 58, "29x29@3x": 87,
+        "40x40@2x": 80, "40x40@3x": 120,
+        "60x60@2x": 120, "60x60@3x": 180,
+        "76x76": 76, "76x76@2x": 152,
+        "76x76~ipad": 76, "76x76@2x~ipad": 152,
+        "83.5x83.5@2x": 167, "83.5x83.5@2x~ipad": 167,
+        "1024x1024": 1024,
+    }
+    for suffix, px in sizes.items():
+        im.resize((px, px), Image.LANCZOS).save(os.path.join(out, f"{base}{suffix}.png"), "PNG")
+    files = [base + s for s in ("20x20@2x", "20x20@3x", "29x29@2x", "29x29@3x",
+             "40x40@2x", "40x40@3x", "60x60@2x", "60x60@3x",
+             "76x76", "76x76@2x", "83.5x83.5@2x", "1024x1024")]
+    plist["CFBundleIcons"] = {"CFBundlePrimaryIcon": {"CFBundleIconFiles": files}}
+    plist["CFBundleIcons~ipad"] = {"CFBundlePrimaryIcon": {"CFBundleIconFiles": files}}
+    print(f"icon: {os.path.basename(icns)} -> {len(sizes)} PNGs + CFBundleIcons")
+
+
 def main():
     global TMP
     ap = argparse.ArgumentParser()
@@ -272,11 +317,6 @@ def main():
             set_ios_build(m)
         except ValueError as e:
             sys.exit(f"Mach-O prep failed for {m}: {e}")
-        try:
-            if align_string_pool(m):  # before dependency analysis
-                print(f"aligned LINKEDIT string pool: {os.path.relpath(m, out)}")
-        except ValueError as e:
-            print(f"warning: could not align string pool ({os.path.relpath(m, out)}): {e}")
 
     # 3. Gap analysis across all binaries
     idx = gap.IOSIndex()
@@ -347,6 +387,7 @@ def main():
 
     # Rewrite load commands with LIEF
     main_exe = os.path.join(out, exe)
+    macos_dylibs = set(os.listdir(os.path.join(out, MAC_ROOT, "Contents", "MacOS")))
     for m in machos:
         binary = load_thin(m)
         changes = {}
@@ -377,10 +418,20 @@ def main():
                 new = new.replace("@loader_path/", f"@executable_path/{MAC_ROOT}/Contents/MacOS/")
             if new != old:
                 rp.path = new
-        if "@executable_path/Frameworks" not in [str(r.path) for r in binary.rpaths]:
+        rp_paths = [str(r.path) for r in binary.rpaths]
+        if "@executable_path/Frameworks" not in rp_paths:
             binary.add(lief.MachO.RPathCommand.create("@executable_path/Frameworks"))
+            rp_paths.append("@executable_path/Frameworks")
+        macos_rp = f"@executable_path/{MAC_ROOT}/Contents/MacOS"
+        if (any(d.startswith("@rpath/") and os.path.basename(d) in macos_dylibs for d in deps[m])
+                and macos_rp not in rp_paths):
+            binary.add(lief.MachO.RPathCommand.create(macos_rp))
         binary.write(m)
         os.chmod(m, 0o755)
+        try:
+            align_string_pool(m)  # LIEF rebuilds LINKEDIT; re-align the string pool
+        except ValueError as e:
+            print(f"warning: could not align string pool ({os.path.relpath(m, out)}): {e}")
 
     # 4. Info.plist
     ios = plistlib.load(open(os.path.join(SHIM_DIR, "Info-ios.plist"), "rb"))
@@ -405,6 +456,7 @@ def main():
         plist["SHIMAppParentRedirect"] = a.redirect_app_parent
     if a.report_memory_gb:
         plist["SHIMReportedMemoryGB"] = a.report_memory_gb
+    install_icons(mac_plist, plist, out, contents)
     plistlib.dump(plist, open(os.path.join(out, "Info.plist"), "wb"))
 
     if a.ipa:

@@ -95,8 +95,7 @@ The pipeline:
    the Mac plist and `tools-linux/shim/Info-ios.plist` (adds `UIApplicationSceneManifest`, memory/network/
    trace switches).
 2. **Mach-O** — take the arm64 slice with a small fat parser (no `llvm-lipo`); LIEF retags
-   `LC_BUILD_VERSION` to iOS 17.0 / SDK 27.1 and strips the signature; `align_string_pool` nudges the symbol
-   string table to 8-byte alignment.
+   `LC_BUILD_VERSION` to iOS 17.0 / SDK 27.1 and strips the signature.
 3. **Gap analysis** — parse the iPhoneOS SDK `.tbd` files (`gap.py`), read imports with
    `lief.MachO.Binary.bindings` (symbol, library, weak), and decide which libraries need a shim or re-export
    (`AudioUnit → AudioToolbox`, `Cocoa → libShim_AppKit`).
@@ -108,7 +107,13 @@ The pipeline:
    `-framework Foundation UIKit QuartzCore CoreGraphics Metal GameController`, re-exports, and `compat.c`).
 6. **Load commands** — LIEF rewrites dylib paths (`@rpath/libShim_<Name>.dylib`, iOS system paths, flattened
    framework paths), adds `LC_RPATH @executable_path/Frameworks` if missing, and re-writes the main binary.
-7. **IPA** — zip `Payload/<App>.app` into `<out>.ipa` (unsigned). `xtool install` signs and installs it.
+   LIEF rebuilds `__LINKEDIT` and can leave `LC_SYMTAB.stroff` unaligned, so `align_string_pool` runs again
+   after this write (it grows the unsigned file by 0-7 bytes and updates `__LINKEDIT` when the string pool
+   ends the file).
+7. **IPA** — zip `Payload/<App>.app` into `<out>.ipa` (unsigned). Before packing, the converter turns the
+   Mac `.icns` (`CFBundleIconFile` / `CFBundleIconName`) into PNGs at the bundle root and writes
+   `CFBundleIcons` / `CFBundleIcons~ipad` (needs Pillow in the converter's Python; without it the app still
+   installs, with a blank icon). `xtool install` signs and installs it.
 
 ## 5. Build & run the probe (no Mac, from scratch)
 
@@ -144,6 +149,20 @@ Expected log: `PROBE device OK queue OK layer OK`, `PROBE runtime shader OK`, `P
 - **Load-command slack.** If the converter adds `LC_RPATH` to an executable that has little padding before
   its first section, `xtool` later fails with `insufficient room to write code signature load command`.
   Build app binaries with `-Wl,-rpath,@executable_path/Frameworks` (then no rpath is added), or ensure slack.
+- **`dyld: mis-aligned LINKEDIT string pool`.** LIEF's rewrite can leave `LC_SYMTAB.stroff` at a non-8-byte
+  offset (seen on Civilization VII: main binary, `libMediaDecoders.Mac.dylib`, `libsteam_api.dylib`). The
+  converter now re-aligns after the LIEF write; for an app converted by an older build, call
+  `macho.align_string_pool` on every Mach-O before re-signing.
+- **Huge IPAs exceed xtool's RAM.** `xtool install`'s uploader (`IPAUploader.upload`) reads the whole signed
+  IPA into memory (`Data(contentsOf:)`). A 30+ GB game fails in `Connecting` with
+  `Cannot allocate memory` even on a 16 GB machine. Workaround used for Civilization VII: while `xtool
+  install` is signing/packaging, hardlink the signed IPA out of
+  `~/.cache/xtool/pid-*/dir-staging-*/staging/app.ipa` (it is deleted when the command exits), then install
+  it with `pymobiledevice3 apps install --streaming <signed.ipa>` (streams zip entries; ~21 min for 31 GB
+  over USB).
+- **Long remote jobs must survive logout.** `setsid`/`nohup` still belong to the logind session scope and
+  are killed on SSH disconnect. Use `systemd-run --user --unit=... --collect --property=StandardOutput=append:...`
+  (or tmux/screen) on the Bazzite box.
 - **xtool install stalls** after `[Installing] 100%` when replacing a still-running app (it usually did
   install, but the command does not return). Uninstall the old build first and wrap with `timeout 150`.
 - **zip missing** on minimal hosts → `convert_app.py` uses Python's `zipfile`; the example script does too.

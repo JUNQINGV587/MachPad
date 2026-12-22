@@ -8,10 +8,13 @@ CPU_TYPE_ARM64 = 0x0100000C
 
 
 def align_string_pool(path):
-    """Align LC_SYMTAB strings using trailing padding before the code signature.
+    """Align LC_SYMTAB strings to 8 bytes.
 
-    Return whether the file changed. Refuse layouts requiring other data to move.
-    (Verbatim from upstream tools/macho.py; the caller signs the modified binary again.)
+    Upstream consumes zero padding before the code signature.  The Linux port
+    writes these binaries without a signature and LIEF can leave the string pool
+    at EOF, so also grow the file by 0-7 bytes and update __LINKEDIT in that
+    case.  Return whether the file changed.  The caller signs the modified
+    binary again.
     """
     path = Path(path)
     data = bytearray(path.read_bytes())
@@ -35,7 +38,7 @@ def align_string_pool(path):
         elif cmd == 0x1d:  # LC_CODE_SIGNATURE
             signature = struct.unpack_from("<I", data, offset + 8)[0]
         elif cmd == 0x19 and data[offset + 8:offset + 24].rstrip(b"\0") == b"__LINKEDIT":
-            linkedit = struct.unpack_from("<QQ", data, offset + 40)
+            linkedit = offset
         offset += size
     if symtab is None:
         return False
@@ -45,16 +48,31 @@ def align_string_pool(path):
         return False
     pool_end = stroff + strsize
     boundary = signature if signature is not None else len(data)
-    # Only consume the alignment padding at the end of LINKEDIT's string pool.
-    if (linkedit is None or stroff < max(end, linkedit[0])
-            or boundary > min(len(data), sum(linkedit))
-            or boundary != (pool_end + 7) // 8 * 8
-            or pool_end + padding > boundary
-            or any(data[pool_end:boundary])):
+    if linkedit is None:
+        raise ValueError(f"no __LINKEDIT segment: {path.name}")
+    vmaddr, vmsize, fileoff, filesize = struct.unpack_from("<QQQQ", data, linkedit + 24)
+    linkedit_end = fileoff + filesize
+    in_place = (stroff >= max(end, fileoff)
+                and boundary <= min(len(data), linkedit_end)
+                and boundary == (pool_end + 7) // 8 * 8
+                and pool_end + padding <= boundary
+                and not any(data[pool_end:boundary]))
+    # Grow by the alignment padding when the string pool ends the unsigned file.
+    grow = (signature is None and pool_end == len(data) == linkedit_end
+            and stroff >= max(end, fileoff))
+    if not in_place and not grow:
         raise ValueError(f"cannot align string pool using trailing padding: {path.name}")
-    data[stroff + padding:pool_end + padding] = data[stroff:pool_end]
-    data[stroff:stroff + padding] = bytes(padding)
+    if grow:
+        data[stroff:] = bytes(padding) + bytes(data[stroff:pool_end])
+    else:
+        data[stroff + padding:pool_end + padding] = data[stroff:pool_end]
+        data[stroff:stroff + padding] = bytes(padding)
     struct.pack_into("<I", data, symtab + 16, stroff + padding)
+    if grow:
+        new_filesize = filesize + padding
+        new_vmsize = vmsize if vmsize >= new_filesize else (new_filesize + 0x3FFF) & ~0x3FFF
+        struct.pack_into("<Q", data, linkedit + 32, new_vmsize)
+        struct.pack_into("<QQ", data, linkedit + 40, fileoff, new_filesize)
     path.write_bytes(data)
     return True
 
