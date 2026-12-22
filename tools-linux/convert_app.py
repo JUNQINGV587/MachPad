@@ -38,6 +38,7 @@ DATA_NAME = re.compile(r"^_(k[A-Z_]|NS\w*(Notification|ColorSpace|PasteboardType
 STRING_CONSTANT = re.compile(r"Notification|Key|Property|Type|Name|ColorSpace|Pasteboard|RunLoopMode|Hint|kSecOID|kCFNetwork|kCGDisplay|kTIS")
 SHIM_DIR = os.path.join(HERE, "shim")
 COMPAT = os.path.join(SHIM_DIR, "compat.c")  # compiler-rt availability builtins for the Linux toolchain
+STEAM_STUB_SRC = os.path.normpath(os.path.join(HERE, "..", "shim", "steam", "steam_api_stub.c"))
 SDK = IPHONE_SDK
 MACHO_MAGICS = {b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
                 b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"}
@@ -258,6 +259,23 @@ def install_icons(mac_plist, plist, out, contents):
     print(f"icon: {os.path.basename(icns)} -> {len(sizes)} PNGs + CFBundleIcons")
 
 
+def install_steam_stub(out):
+    """--steam-stub: compile the offline Steam API stub over the bundled libsteam_api.dylib.
+
+    The converted main exe depends on @executable_path/Mac/Contents/MacOS/libsteam_api.dylib
+    (rewritten from its original @loader_path/ dependency), so the stub replaces the real
+    dylib in place. Only meaningful for games the user owns (store-client bypass).
+    """
+    dst = os.path.join(out, MAC_ROOT, "Contents", "MacOS", "libsteam_api.dylib")
+    if not os.path.exists(dst):
+        print("warning: --steam-stub: no libsteam_api.dylib in the output; nothing to replace")
+        return
+    run(CLANG, "-target", "arm64-apple-ios17.0", "-isysroot", SDK,
+        "-dynamiclib", "-install_name", "@loader_path/libsteam_api.dylib",
+        *IOS_LINK, STEAM_STUB_SRC, "-o", dst)
+    print(f"steam-stub: replaced {os.path.relpath(dst, out)} with the offline stub")
+
+
 def main():
     global TMP
     ap = argparse.ArgumentParser()
@@ -281,6 +299,8 @@ def main():
                     help="kept for CLI compatibility; signing is left to xtool (free teams get only isFree capabilities)")
     ap.add_argument("--redirect", action="append", default=[], metavar="PATH_PART=HOME_REL",
                     help="rewrite file paths containing PATH_PART to <home>/HOME_REL (e.g. /Resources/Packages=Documents/packages)")
+    ap.add_argument("--steam-stub", action="store_true",
+                    help="replace bundled libsteam_api.dylib with a minimal offline stub (only for games the user owns)")
     a = ap.parse_args()
     out = os.path.abspath(a.out_app)
     TMP = os.path.dirname(out)
@@ -458,6 +478,9 @@ def main():
         plist["SHIMReportedMemoryGB"] = a.report_memory_gb
     install_icons(mac_plist, plist, out, contents)
     plistlib.dump(plist, open(os.path.join(out, "Info.plist"), "wb"))
+
+    if a.steam_stub:
+        install_steam_stub(out)
 
     if a.ipa:
         ipa = pack_ipa(out, out + ".ipa")
