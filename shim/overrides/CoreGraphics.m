@@ -38,8 +38,8 @@ EXPORT CFArrayRef CGDisplayCopyAllDisplayModes(CGDirectDisplayID d, CFDictionary
 }
 EXPORT void CGDisplayModeRelease(CGDisplayModeRef m) {}
 EXPORT CGDisplayModeRef CGDisplayModeRetain(CGDisplayModeRef m) { return m; }
-EXPORT size_t CGDisplayModeGetWidth(CGDisplayModeRef m) { size_t v = ScreenPixels().width / 2; static int n; if (n++ < 4) NSLog(@"SHIM CG ModeGetWidth %zu", v); return v; }   // points
-EXPORT size_t CGDisplayModeGetHeight(CGDisplayModeRef m) { size_t v = ScreenPixels().height / 2; static int n; if (n++ < 4) NSLog(@"SHIM CG ModeGetHeight %zu", v); return v; }
+EXPORT size_t CGDisplayModeGetWidth(CGDisplayModeRef m) { size_t v = ScreenPixels().width; static int n; if (n++ < 4) NSLog(@"SHIM CG ModeGetWidth %zu", v); return v; }   // pixels
+EXPORT size_t CGDisplayModeGetHeight(CGDisplayModeRef m) { size_t v = ScreenPixels().height; static int n; if (n++ < 4) NSLog(@"SHIM CG ModeGetHeight %zu", v); return v; }
 EXPORT size_t CGDisplayModeGetPixelWidth(CGDisplayModeRef m) { return ScreenPixels().width; }
 EXPORT size_t CGDisplayModeGetPixelHeight(CGDisplayModeRef m) { return ScreenPixels().height; }
 EXPORT double CGDisplayModeGetRefreshRate(CGDisplayModeRef m) { return gHz; }

@@ -39,6 +39,28 @@ static CGRect ShimScreenBounds(void) {
     return CGRectMake(0, 0, 1376, 1032);
 }
 
+// Mac applications expect a point-based screen whose backing store is scaled by
+// backingScaleFactor.  The game instead sizes its renderer and UI from the
+// display mode: with a 2752x2064 pixel display it wants to lay out in those
+// same units (scale = displayModeWidth / NSScreen.frame.width must be 1).
+// Keep the UIKit host view in points (1376x1032) and expose the pixel-sized
+// coordinate space to the game; touch coordinates are multiplied by the same
+// display scale before being delivered as AppKit events.
+static CGFloat ShimDisplayScale(void) {
+    if (gRootVC) {
+        CGFloat s = gRootVC.view.traitCollection.displayScale;
+        if (s > 0) return s;
+    }
+    CGFloat s = UIScreen.mainScreen.scale;
+    return s > 0 ? s : 2.0;
+}
+
+static CGRect ShimLogicalScreenBounds(void) {
+    CGRect b = ShimScreenBounds();
+    CGFloat s = ShimDisplayScale();
+    return CGRectMake(0, 0, b.size.width * s, b.size.height * s);
+}
+
 static id ShimMissing(id self, SEL _cmd, ...) { return nil; }
 static id ShimMissingInit(id self, SEL _cmd, ...) { return self; }  // a nil init would drop the object
 
@@ -210,6 +232,15 @@ SHIM_RESOLVE
 }
 - (instancetype)init { return [self initWithFrame:CGRectZero]; }
 - (CGRect)bounds { return CGRectMake(0, 0, _frame.size.width, _frame.size.height); }
+// NSView frames are in the game's logical (pixel-sized) coordinate space,
+// while the backing UIKit host view stays in screen points.
+- (void)setFrame:(CGRect)frame {
+    _frame = frame;
+    if (_hostView.superview) {
+        CGFloat s = ShimDisplayScale();
+        _hostView.frame = CGRectMake(frame.origin.x / s, frame.origin.y / s, frame.size.width / s, frame.size.height / s);
+    }
+}
 - (void)setLayer:(CALayer *)layer {
     [_layer removeFromSuperlayer];
     _layer = layer;
@@ -238,6 +269,8 @@ SHIM_RESOLVE
     [_shimSubviews addObject:v];
     v.superview = self;
     v.hostView.userInteractionEnabled = NO;  // touches stay with the window's host view
+    CGFloat s = ShimDisplayScale();
+    v.hostView.frame = CGRectMake(v.frame.origin.x / s, v.frame.origin.y / s, v.frame.size.width / s, v.frame.size.height / s);
     [_hostView addSubview:v.hostView];
 }
 - (void)removeFromSuperview {
@@ -289,7 +322,9 @@ SHIM_RESOLVE
 @implementation ShimHostView
 - (void)layoutSubviews {
     [super layoutSubviews];
-    self.nsView.frame = self.bounds;
+    CGFloat s = self.traitCollection.displayScale;
+    if (s <= 0) s = 2.0;
+    self.nsView.frame = CGRectMake(0, 0, self.bounds.size.width * s, self.bounds.size.height * s);
     for (CALayer *l in self.layer.sublayers) {
         l.frame = self.bounds;
         l.contentsScale = self.traitCollection.displayScale;
@@ -298,7 +333,9 @@ SHIM_RESOLVE
 - (NSEvent *)eventOfType:(NSEventType)type at:(CGPoint)p {
     NSEvent *e = [NSEvent new];
     e.type = type;
-    e.locationInWindow = CGPointMake(p.x, self.bounds.size.height - p.y);  // AppKit origin is bottom-left
+    CGFloat s = self.traitCollection.displayScale;
+    if (s <= 0) s = 2.0;
+    e.locationInWindow = CGPointMake(p.x * s, (self.bounds.size.height - p.y) * s);  // AppKit origin is bottom-left
     gMouse = e.locationInWindow;
     e.timestamp = NSProcessInfo.processInfo.systemUptime;
     e.window = self.nsView.window;
@@ -361,8 +398,10 @@ SHIM_RESOLVE
     CGPoint d = [g translationInView:self];
     [g setTranslation:CGPointZero inView:self];
     NSEvent *e = [self eventOfType:NSEventTypeScrollWheel at:[g locationInView:self]];
-    e.scrollingDeltaX = e.deltaX = d.x / 4;
-    e.scrollingDeltaY = e.deltaY = d.y / 4;
+    CGFloat s = self.traitCollection.displayScale;
+    if (s <= 0) s = 2.0;
+    e.scrollingDeltaX = e.deltaX = d.x * s / 4;
+    e.scrollingDeltaY = e.deltaY = d.y * s / 4;
     e.hasPreciseScrollingDeltas = YES;
     ShimDispatch(e);
 }
@@ -425,11 +464,12 @@ static void ShimAttach(NSWindow *w) {
     UIView *v = w.contentView.hostView;
     if (v.superview == gRootVC.view) return;
     CGRect bounds = ShimScreenBounds();
+    CGRect logical = w.frame;
+    if (logical.size.width < 1 || logical.size.height < 1) logical = ShimLogicalScreenBounds();
+    w.contentView.frame = logical;
     v.frame = bounds;
     v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [gRootVC.view addSubview:v];
-    w.contentView.frame = bounds;
-    w.frame = bounds;  // a Mac window becomes the whole screen
     ShimNotify(w, @"DidResize");
     ShimNotify(w, @"DidBecomeMain");
     ShimNotify(w, @"DidBecomeKey");
@@ -440,7 +480,7 @@ SHIM_RESOLVE
 - (instancetype)initWithContentRect:(CGRect)rect styleMask:(NSUInteger)style backing:(NSUInteger)backing defer:(BOOL)defer {
     if ((self = [super init])) {
         static int n; if (n++ < 4) NSLog(@"SHIM NSWindow init rect %g x %g", rect.size.width, rect.size.height);
-        if (rect.size.width < 1 || rect.size.height < 1) rect = ShimScreenBounds();
+        if (rect.size.width < 1 || rect.size.height < 1) rect = ShimLogicalScreenBounds();
         _frame = rect;
         self.contentView = [[NSView alloc] initWithFrame:rect];
     }
@@ -525,7 +565,7 @@ SHIM_RESOLVE
 SHIM_RESOLVE
 + (instancetype)mainScreen { static NSScreen *s; if (!s) s = [NSScreen new]; return s; }
 + (NSArray *)screens { return @[[self mainScreen]]; }
-- (CGRect)frame { CGRect b = ShimScreenBounds(); static int n; if (n++ < 4) NSLog(@"SHIM NSScreen frame %g x %g", b.size.width, b.size.height); return b; }
+- (CGRect)frame { CGRect b = ShimLogicalScreenBounds(); static int n; if (n++ < 4) NSLog(@"SHIM NSScreen frame %g x %g", b.size.width, b.size.height); return b; }
 - (CGRect)visibleFrame { return [self frame]; }
 - (NSDictionary *)deviceDescription { return @{@"NSScreenNumber": @1, @"NSDeviceSize": [NSValue valueWithCGSize:[self frame].size]}; }
 - (NSString *)localizedName { return @"iPad"; }

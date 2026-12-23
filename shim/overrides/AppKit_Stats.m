@@ -14,6 +14,13 @@ static atomic_uint gDrawables;
 static IMP gNextDrawable;
 
 static id ShimNextDrawable(id self, SEL _cmd) {
+    static int once; if (once++ < 6) {
+        CALayer *l = (CALayer *)self;
+        CAMetalLayer *m = (CAMetalLayer *)self;
+        NSLog(@"SHIM Metal layer bounds=%g x %g contentsScale=%g drawable=%g x %g",
+              l.bounds.size.width, l.bounds.size.height, l.contentsScale,
+              m.drawableSize.width, m.drawableSize.height);
+    }
     atomic_fetch_add(&gDrawables, 1);
     // Metal HUD follows a layer; games that swap or reconfigure layers lose it (Crimson Desert)
     static int hud = -1;
