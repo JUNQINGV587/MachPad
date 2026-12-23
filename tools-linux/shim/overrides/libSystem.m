@@ -637,7 +637,7 @@ char *shim_realpath(const char *path, char *out) {
     REAL(char *, "realpath$DARWIN_EXTSN", const char *, char *); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf), out);
 }
 
-// MARK: Path hooks beyond open/stat/access. Civ7's SetupLocalization fails after the access()
+// MARK: Path hooks beyond open/stat/access. Some games fail during localization setup after the access()
 // redirect succeeds: BasicDatabase::Bootstrap then enumerates the schema folders with the
 // imported fts_open, which without a hook still names the (moved) Mac bundle layout, so the
 // enumeration comes back empty and the localization database has no tables. Engines also touch

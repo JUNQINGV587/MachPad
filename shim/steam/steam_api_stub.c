@@ -3,7 +3,7 @@
  *
  * Installed over the bundled Contents/MacOS/libsteam_api.dylib by
  * convert_app.py --steam-stub so the game gets past its Steam check without a
- * Steam client. Exports exactly the 11 symbols CivilizationVII (and friends)
+ * Steam client. Exports exactly the 11 symbols typical games import (and friends)
  * import; every interface method is a zero stub except the few hand-answered
  * ones below (vtable offsets validated against the real libsteam_api).
  *
@@ -183,7 +183,7 @@ int SteamInternal_SteamAPI_Init(const char *version, void *errMsg)
  *   p[0x08] = state qword
  *   p[0x10] = context slot; the initialiser stores the interface here
  * and _SteamInternal_ContextInit runs the initialiser at most once, then
- * returns p+0x10. Civ7's initialiser does
+ * returns p+0x10. The game's initialiser does
  *   *context = SteamInternal_FindOrCreateUserInterface(
  *                 SteamAPI_GetHSteamUser(), "SteamInput006");
  * and the game dereferences *context right after SetupMetaprogression-
