@@ -8,6 +8,7 @@
 #import <dirent.h>
 #import <errno.h>
 #import <fcntl.h>
+#import <fts.h>
 #import <pthread.h>
 #import <stdarg.h>
 #import <stdio.h>
@@ -15,6 +16,7 @@
 #import <string.h>
 #import <sys/stat.h>
 #import <sys/mount.h>
+#import <sys/time.h>
 #import <signal.h>
 #import <objc/runtime.h>
 #import <sys/ucontext.h>
@@ -633,6 +635,69 @@ EXPORT int rename(const char *a, const char *b) {
 EXPORT char *shim_realpath(const char *path, char *out) __asm__("_realpath$DARWIN_EXTSN");
 char *shim_realpath(const char *path, char *out) {
     REAL(char *, "realpath$DARWIN_EXTSN", const char *, char *); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf), out);
+}
+
+// MARK: Path hooks beyond open/stat/access. Civ7's SetupLocalization fails after the access()
+// redirect succeeds: BasicDatabase::Bootstrap then enumerates the schema folders with the
+// imported fts_open, which without a hook still names the (moved) Mac bundle layout, so the
+// enumeration comes back empty and the localization database has no tables. Engines also touch
+// data paths through lstat/statfs/readlink/utimes/freopen; redirect them all. fts_read/fts_close
+// /fts_set need no hook -- they only ever see the FTS handle, never a path.
+EXPORT FTS *fts_open(char *const *path_argv, int options, int (*compar)(const FTSENT **, const FTSENT **)) {
+    REAL(FTS *, "fts_open", char *const *, int, int (*)(const FTSENT **, const FTSENT **));
+    if (!path_argv) return real(path_argv, options, compar);
+    // A failed allocation below must stay invisible to the caller: the fallback paths restore
+    // this value when the real call succeeds; a failed real() call always keeps its own errno.
+    int entry_errno = errno;
+    size_t n = 0;
+    while (path_argv[n]) n++;
+    char **new_argv = calloc(n + 1, sizeof(char *));
+    if (!new_argv) {                              // no room to redirect: pass the original list
+        FTS *f = real(path_argv, options, compar);
+        if (f) errno = entry_errno;
+        return f;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char buf[PATH_MAX];
+        char *copy = strdup(Redirect(path_argv[i], buf, sizeof buf));
+        if (!copy) {                              // allocation failed: fall back to the original list
+            while (i-- > 0) free(new_argv[i]);
+            free(new_argv);
+            FTS *f = real(path_argv, options, compar);
+            if (f) errno = entry_errno;
+            return f;
+        }
+        new_argv[i] = copy;
+    }
+    // Darwin/BSD fts copies each path into its FTSENT record at open time and does not keep
+    // the caller's array or strings, so release both once real() has returned -- success or
+    // NULL alike. The real call's errno survives the frees.
+    FTS *f = real(new_argv, options, compar);
+    int call_errno = errno;
+    for (size_t i = 0; i < n; i++) free(new_argv[i]);
+    free(new_argv);
+    errno = call_errno;
+    return f;
+}
+EXPORT int lstat(const char *path, struct stat *st) {
+    REAL(int, "lstat", const char *, struct stat *); char buf[PATH_MAX];
+    int r = real(Redirect(path, buf, sizeof buf), st); LogMissing("lstat", path, r); return r;
+}
+EXPORT int statfs(const char *path, struct statfs *buf) {
+    REAL(int, "statfs", const char *, struct statfs *); char p[PATH_MAX];
+    return real(Redirect(path, p, sizeof p), buf);
+}
+EXPORT ssize_t readlink(const char *path, char *buf, size_t bufsiz) {
+    REAL(ssize_t, "readlink", const char *, char *, size_t); char p[PATH_MAX];
+    return real(Redirect(path, p, sizeof p), buf, bufsiz);
+}
+EXPORT int utimes(const char *path, const struct timeval times[2]) {
+    REAL(int, "utimes", const char *, const struct timeval *); char p[PATH_MAX];
+    return real(Redirect(path, p, sizeof p), times);
+}
+EXPORT FILE *freopen(const char *path, const char *mode, FILE *stream) {
+    REAL(FILE *, "freopen", const char *, const char *, FILE *); char buf[PATH_MAX];
+    return real(Redirect(path, buf, sizeof buf), mode, stream);
 }
 
 // MARK: reported RAM (Info.plist SHIMReportedMemoryGB). Some engines size their address-space
