@@ -2,6 +2,8 @@
 // - Bundle path: Info.plist SHIMMacRoot = "Mac" means the Mac app tree lives in
 //   <app>/Mac/Contents; -[NSBundle bundlePath]/executablePath/resourcePath on the main bundle
 //   report <app>/Mac, <app>/Mac/Contents/MacOS/<exe> and <app>/Mac/Contents/Resources as on macOS.
+//   Small packages omit Mac/Contents/Resources; once the first-launch migration has copied the
+//   tree to ~/Documents/Resources, resource lookups fall back to that copy.
 // - Mono: iOS forbids JIT, so the moment libmonobdwgc loads we switch it to
 //   interpreter-only (MONO_AOT_MODE_INTERP_ONLY). Override with SHIM_MONO_AOT_MODE.
 #import <Foundation/Foundation.h>
@@ -28,8 +30,22 @@ static void ImageAdded(const struct mach_header *mh, intptr_t slide) {
 static NSString *gMacRoot;
 static IMP gBundlePath, gExecutablePath, gResourcePath;
 
+// Small IPA packages deliberately omit Mac/Contents/Resources; the first launch migrates the
+// tree into the app container at ~/Documents/Resources. Pick the resource directory in order:
+// the Mac tree's Resources, then the migrated copy, then the old hardcoded Mac path.
+static NSString *ShimResourcesDirectory(void) {
+    if (!gMacRoot) return nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    BOOL isDir = NO;
+    NSString *mac = [gMacRoot stringByAppendingPathComponent:@"Contents/Resources"];
+    if ([fm fileExistsAtPath:mac isDirectory:&isDir] && isDir) return mac;
+    NSString *migrated = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Resources"];
+    if ([fm fileExistsAtPath:migrated isDirectory:&isDir] && isDir) return migrated;
+    return mac;
+}
+
 static NSString *ShimResourcePath(NSBundle *self, SEL _cmd) {
-    return self == NSBundle.mainBundle && gMacRoot ? [gMacRoot stringByAppendingPathComponent:@"Contents/Resources"]
+    return self == NSBundle.mainBundle && gMacRoot ? ShimResourcesDirectory()
                                                    : ((NSString *(*)(id, SEL))gResourcePath)(self, _cmd);
 }
 
@@ -58,12 +74,16 @@ static NSURL *ShimExecutableURL(NSBundle *self, SEL _cmd) {
                                                    : ((NSURL *(*)(id, SEL))gExecutableURL)(self, _cmd);
 }
 
-// Main-bundle resource lookups fall back to the Mac tree's Contents/Resources.
+// Main-bundle resource lookups fall back to the Mac tree's Contents/Resources, then to the
+// migrated copy in ~/Documents/Resources (small IPA packages).
 static IMP gPathForResource, gURLForResource;
 static NSString *ShimMacResource(NSString *name, NSString *ext) {
     NSString *file = ext.length ? [name stringByAppendingPathExtension:ext] : name;
+    NSFileManager *fm = NSFileManager.defaultManager;
     NSString *p = [gMacRoot stringByAppendingFormat:@"/Contents/Resources/%@", file];
-    return [NSFileManager.defaultManager fileExistsAtPath:p] ? p : nil;
+    if ([fm fileExistsAtPath:p]) return p;
+    p = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Resources"] stringByAppendingPathComponent:file];
+    return [fm fileExistsAtPath:p] ? p : nil;
 }
 static NSString *ShimPathForResource(NSBundle *self, SEL _cmd, NSString *name, NSString *ext) {
     NSString *r = ((NSString *(*)(id, SEL, id, id))gPathForResource)(self, _cmd, name, ext);
@@ -165,10 +185,15 @@ static void ShimAbsorbMissing(Class c) {
     if (c) class_addMethod(c, @selector(forwardingTargetForSelector:), (IMP)ShimForwardToSink, "@@::");
 }
 
-// MARK: Metal default library lives in the Mac tree (Mac/Contents/Resources/default.metallib)
+// MARK: Metal default library lives in the Mac tree (Mac/Contents/Resources/default.metallib),
+// falling back to the migrated ~/Documents/Resources copy for small packages.
 
 static id<MTLLibrary> ShimMacDefaultLibrary(id<MTLDevice> device) {
-    NSString *path = [gMacRoot stringByAppendingPathComponent:@"Contents/Resources/default.metallib"];
+    NSString *path = [ShimResourcesDirectory() stringByAppendingPathComponent:@"default.metallib"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
+        // Not in the resource directory: keep the old behavior and try the Mac tree path anyway.
+        path = [gMacRoot stringByAppendingPathComponent:@"Contents/Resources/default.metallib"];
+    }
     NSError *err = nil;
     id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&err];
     NSLog(@"SHIM Metal default library %@ -> %@ %@", path.lastPathComponent, lib ? @"loaded" : @"FAILED", err ?: @"");
