@@ -31,16 +31,17 @@ static NSString *gMacRoot;
 static IMP gBundlePath, gExecutablePath, gResourcePath;
 
 // Small IPA packages deliberately omit Mac/Contents/Resources; the first launch migrates the
-// tree into the app container at ~/Documents/Resources. Pick the resource directory in order:
-// the Mac tree's Resources, then the migrated copy, then the old hardcoded Mac path.
+// tree into the app container at ~/Documents/Resources. The libSystem shim's stat interception
+// makes the Mac path look present even when it is not, so check the migrated copy FIRST, then
+// the Mac tree's Resources; the Mac path stays the fallback return value.
 static NSString *ShimResourcesDirectory(void) {
     if (!gMacRoot) return nil;
     NSFileManager *fm = NSFileManager.defaultManager;
     BOOL isDir = NO;
-    NSString *mac = [gMacRoot stringByAppendingPathComponent:@"Contents/Resources"];
-    if ([fm fileExistsAtPath:mac isDirectory:&isDir] && isDir) return mac;
     NSString *migrated = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Resources"];
     if ([fm fileExistsAtPath:migrated isDirectory:&isDir] && isDir) return migrated;
+    NSString *mac = [gMacRoot stringByAppendingPathComponent:@"Contents/Resources"];
+    if ([fm fileExistsAtPath:mac isDirectory:&isDir] && isDir) return mac;
     return mac;
 }
 
