@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
 
 #define VT_SLOTS 256 /* every interface gets an over-sized zero vtable */
 
@@ -142,12 +143,133 @@ int SteamInternal_SteamAPI_Init(const char *version, void *errMsg)
     return 0; /* SDK convention: 0 = success (game does cmp w0,#0) */
 }
 
+/* ---- SteamInternal_ContextInit ----
+ *
+ * The real libsteam_api lays out every global ContextInitData as:
+ *   p[0x00] = initialiser function pointer (lives in the game binary)
+ *   p[0x08] = state qword
+ *   p[0x10] = context slot; the initialiser stores the interface here
+ * and _SteamInternal_ContextInit runs the initialiser at most once, then
+ * returns p+0x10. Civ7's initialiser does
+ *   *context = SteamInternal_FindOrCreateUserInterface(
+ *                 SteamAPI_GetHSteamUser(), "SteamInput006");
+ * and the game dereferences *context right after SetupMetaprogression-
+ * Services, so a stub that only returned p+0x10 left *context NULL and
+ * crashed (EXC_BAD_ACCESS at 0x0 on the AppHost thread).
+ *
+ * Concurrency choices:
+ * - One global mutex, recursive, created lazily with pthread_once. The
+ *   initialiser runs while holding it, which cannot deadlock here: the
+ *   mutex is recursive (a same-thread re-entry cannot self-deadlock), and
+ *   the only callbacks an initialiser makes are into this dylib's
+ *   SteamAPI_GetHSteamUser / SteamInternal_FindOrCreateUserInterface,
+ *   neither of which takes this mutex. A same-thread re-entry landing
+ *   here while its own initialiser is running sees state RUNNING and
+ *   returns the context as-is instead of recursing or blocking (the real
+ *   library deadlocks in that case). Another thread simply blocks on the
+ *   mutex until the first initialisation finishes - serialisation, not
+ *   deadlock (one lock, no lock-order cycle).
+ * - Every state read/write happens under the mutex, so no lock-free fast
+ *   path needs acquire/release fencing; ContextInit runs a handful of
+ *   times per launch, so an uncontended mutex costs nothing.
+ * - Per-context state lives in this shim's own slot table and is never
+ *   keyed off the game's initial state-qword value (unknown to us), so a
+ *   surprise value there can never make us skip the initialiser. The
+ *   state qword is still marked with a done sentinel afterwards,
+ *   mirroring the real library for debuggability.
+ *
+ * NULL handling (conservative, no call through a null pointer):
+ * - p == NULL: return NULL. There is no context to point at; the real
+ *   library would crash dereferencing [NULL+8], so this is strictly
+ *   safer. Purely defensive - adrp/add codegen always passes a valid
+ *   address.
+ * - p[0] == NULL: log once and still return p+0x10 (the real contract
+ *   for a valid p). *context stays NULL as the data itself dictates;
+ *   inventing an interface here would be out of scope.
+ */
+#define STEAM_CTX_SLOTS 32
+#define STEAM_CTX_QWORD_DONE 0xFFFFFFFFFFFFFFFFULL
+
+enum { STEAM_CTX_NEW = 0, STEAM_CTX_RUNNING = 1, STEAM_CTX_DONE = 2 };
+
+struct steam_ctx_slot {
+    void *p;
+    int state;
+};
+static struct steam_ctx_slot steam_ctx_slots[STEAM_CTX_SLOTS];
+static int steam_ctx_nslots;
+
+static pthread_once_t steam_ctx_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t steam_ctx_mutex;
+
+static void steam_ctx_mutex_create(void)
+{
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&steam_ctx_mutex, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+
 void *SteamInternal_ContextInit(void *p)
 {
-    /* The real implementation returns (char *)p + 0x10 and leaves the qword
-     * there 0; callers that find a NULL interface skip Steam features. Do not
-     * call anything through p and do not initialise the structure. */
-    return (char *)p + 0x10;
+    void *context;
+    void (*initializer)(void *);
+    struct steam_ctx_slot *slot = NULL;
+    int i;
+
+    if (!p)
+        return NULL; /* defensive only; see NULL handling above */
+
+    context = (char *)p + 0x10;
+    initializer = *(void (**)(void *))p; /* function pointer at p[0] */
+
+    pthread_once(&steam_ctx_once, steam_ctx_mutex_create);
+    pthread_mutex_lock(&steam_ctx_mutex);
+
+    for (i = 0; i < steam_ctx_nslots; i++) {
+        if (steam_ctx_slots[i].p == p) {
+            slot = &steam_ctx_slots[i];
+            break;
+        }
+    }
+    if (!slot && steam_ctx_nslots < STEAM_CTX_SLOTS) {
+        slot = &steam_ctx_slots[steam_ctx_nslots];
+        steam_ctx_nslots++;
+        slot->p = p;
+        slot->state = STEAM_CTX_NEW;
+    }
+
+    if (slot && slot->state == STEAM_CTX_DONE) {
+        /* already initialised by an earlier call; nothing to do */
+    } else if (slot && slot->state == STEAM_CTX_RUNNING) {
+        /* Same-thread re-entry while our own initialiser is running (the
+         * mutex is recursive, so only we can be here). Hand back the
+         * context as-is; *context may still be NULL until the initialiser
+         * finishes. The real library deadlocks in this case. */
+    } else {
+        static int logged_no_init, logged_overflow;
+        if (slot) {
+            slot->state = STEAM_CTX_RUNNING;
+        } else if (!logged_overflow++) {
+            fprintf(stderr, "SHIM steam: ContextInit slot table full; "
+                    "re-initialising %p on every call\n", p);
+        }
+        if (initializer) {
+            /* x0 = p+0x10 on arm64; runs exactly once per p */
+            initializer(context);
+        } else if (!logged_no_init++) {
+            fprintf(stderr, "SHIM steam: ContextInit %p has no initialiser; "
+                    "context left NULL\n", p);
+        }
+        if (slot)
+            slot->state = STEAM_CTX_DONE;
+        /* Mirror the real library: mark the structure's own state qword. */
+        *(uint64_t *)((char *)p + 8) = STEAM_CTX_QWORD_DONE;
+    }
+
+    pthread_mutex_unlock(&steam_ctx_mutex);
+    return context;
 }
 
 int SteamAPI_GetHSteamUser(void)
