@@ -79,8 +79,10 @@ static BOOL ShimResolve(Class cls, SEL sel, BOOL isClass) {
 
 typedef NS_ENUM(NSUInteger, NSEventType) {
     NSEventTypeLeftMouseDown = 1, NSEventTypeLeftMouseUp = 2, NSEventTypeRightMouseDown = 3, NSEventTypeRightMouseUp = 4,
-    NSEventTypeMouseMoved = 5, NSEventTypeLeftMouseDragged = 6,
-    NSEventTypeKeyDown = 10, NSEventTypeKeyUp = 11, NSEventTypeFlagsChanged = 12, NSEventTypeScrollWheel = 22,
+    NSEventTypeMouseMoved = 5, NSEventTypeLeftMouseDragged = 6, NSEventTypeRightMouseDragged = 7,
+    NSEventTypeKeyDown = 10, NSEventTypeKeyUp = 11, NSEventTypeFlagsChanged = 12,
+    NSEventTypeRotate = 18, NSEventTypeScrollWheel = 22,
+    NSEventTypeMagnify = 30, NSEventTypeSmartMagnify = 32,
 };
 
 @interface NSEvent : NSObject
@@ -94,6 +96,8 @@ typedef NS_ENUM(NSUInteger, NSEventType) {
 @property (copy) NSString *characters, *charactersIgnoringModifiers;
 @property BOOL isARepeat, hasPreciseScrollingDeltas;
 @property CGFloat scrollingDeltaX, scrollingDeltaY, deltaX, deltaY;
+@property CGFloat magnification;
+@property float rotation;
 @property NSUInteger phase, momentumPhase;
 @end
 
@@ -196,7 +200,8 @@ SHIM_RESOLVE
 #define SHIM_FORWARD(sel) - (void)sel(NSEvent *)e { [self.nextResponder sel e]; }
 SHIM_FORWARD(mouseDown:) SHIM_FORWARD(mouseUp:) SHIM_FORWARD(mouseDragged:) SHIM_FORWARD(mouseMoved:)
 SHIM_FORWARD(scrollWheel:) SHIM_FORWARD(keyDown:) SHIM_FORWARD(keyUp:) SHIM_FORWARD(flagsChanged:)
-SHIM_FORWARD(rightMouseDown:) SHIM_FORWARD(rightMouseUp:)
+SHIM_FORWARD(rightMouseDown:) SHIM_FORWARD(rightMouseUp:) SHIM_FORWARD(rightMouseDragged:)
+SHIM_FORWARD(magnifyWithEvent:) SHIM_FORWARD(rotateWithEvent:) SHIM_FORWARD(smartMagnifyWithEvent:)
 - (BOOL)acceptsFirstResponder { return NO; }
 - (BOOL)becomeFirstResponder { return YES; }
 - (BOOL)resignFirstResponder { return YES; }
@@ -204,10 +209,32 @@ SHIM_FORWARD(rightMouseDown:) SHIM_FORWARD(rightMouseUp:)
 
 static void ShimDispatch(NSEvent *e);
 
-@interface ShimHostView : UIView
+// Per-app touch compatibility selected by convert_app.py --touch-gestures map.
+// "map" games zoom with the mouse wheel and pan with a left-button drag, so map pinch
+// to the wheel and a two-finger drag to a left-button drag.  The default mode
+// emits the standard AppKit magnify/rotate/smart-magnify events instead.
+static BOOL ShimTouchMapMode(void) {
+    static BOOL map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        id value = [NSBundle.mainBundle objectForInfoDictionaryKey:@"SHIMTouchGestures"];
+        map = [value isKindOfClass:NSString.class] && [value isEqualToString:@"map"];
+    });
+    return map;
+}
+
+@interface ShimHostView : UIView <UIGestureRecognizerDelegate>
 @property (weak) NSView *nsView;
 @property BOOL pointerInside;
 @property (nonatomic) BOOL longPressFired;  // set while a hold's right click stands in for this touch's left press
+@property (nonatomic) BOOL leftDown;
+@property (nonatomic) NSUInteger touchCount;
+@property (nonatomic) BOOL multiTouch;
+@property (nonatomic) BOOL pinching;
+@property (nonatomic) BOOL rotating;
+@property (nonatomic) BOOL panActive;
+@property (nonatomic) CGFloat lastPinchScale;
+@property (nonatomic) CGFloat lastRotation;
 @end
 
 @interface NSView : NSResponder
@@ -359,20 +386,50 @@ SHIM_RESOLVE
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
     static int n; if (n++ < 3) NSLog(@"SHIM touch began (%d)", n);
+    self.touchCount += t.count;
+    if (self.touchCount >= 2) {
+        // A second finger belongs to a multi-touch gesture: end the left press
+        // started by the first finger and leave mouse events to the gestures.
+        self.multiTouch = YES;
+        if (self.leftDown) {
+            self.leftDown = NO;
+            [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t];
+        }
+        return;
+    }
+    self.multiTouch = NO;
     self.longPressFired = NO;  // a new touch never inherits the previous hold's suppression
+    self.leftDown = YES;
     [self send:@selector(mouseDown:) type:NSEventTypeLeftMouseDown touches:t];
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    if (self.multiTouch || self.touchCount >= 2) return;
     if (self.longPressFired) return;  // after the synthesized right click, sliding must not drag the map
     [self send:@selector(mouseDragged:) type:NSEventTypeLeftMouseDragged touches:t];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    self.touchCount = (self.touchCount > t.count) ? self.touchCount - t.count : 0;
+    if (self.multiTouch) {
+        if (self.touchCount == 0) self.multiTouch = NO;
+        return;
+    }
     if (self.longPressFired) { self.longPressFired = NO; return; }  // the hold already closed the left button
-    [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t];
+    if (self.leftDown) {
+        self.leftDown = NO;
+        [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t];
+    }
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
-    if (self.longPressFired) { self.longPressFired = NO; return; }
-    [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t];
+    self.touchCount = (self.touchCount > t.count) ? self.touchCount - t.count : 0;
+    if (self.multiTouch) {
+        if (self.touchCount == 0) self.multiTouch = NO;
+        return;
+    }
+    if (self.longPressFired) { self.longPressFired = NO; self.leftDown = NO; return; }
+    if (self.leftDown) {
+        self.leftDown = NO;
+        [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t];
+    }
 }
 
 - (void)didMoveToWindow {
@@ -383,7 +440,34 @@ SHIM_RESOLVE
     scroll.minimumNumberOfTouches = 2;
     scroll.allowedScrollTypesMask = UIScrollTypeMaskAll;
     scroll.cancelsTouchesInView = NO;
+    scroll.delaysTouchesBegan = NO;
+    scroll.delaysTouchesEnded = NO;
+    scroll.delegate = self;
     [self addGestureRecognizer:scroll];
+    // pinch and rotation -> AppKit trackpad gesture events (or the map-game
+    // compatibility mapping when SHIMTouchGestures is "map")
+    UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(pinch:)];
+    pinch.cancelsTouchesInView = NO;
+    pinch.delaysTouchesBegan = NO;
+    pinch.delaysTouchesEnded = NO;
+    pinch.delegate = self;
+    [self addGestureRecognizer:pinch];
+    UIRotationGestureRecognizer *rotate = [[UIRotationGestureRecognizer alloc] initWithTarget:self action:@selector(rotate:)];
+    rotate.cancelsTouchesInView = NO;
+    rotate.delaysTouchesBegan = NO;
+    rotate.delaysTouchesEnded = NO;
+    rotate.delegate = self;
+    [self addGestureRecognizer:rotate];
+    // two-finger double tap -> explicit smart magnify (used by apps that do not
+    // implement the pinch event)
+    UITapGestureRecognizer *smart = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(smartMagnify:)];
+    smart.numberOfTapsRequired = 2;
+    smart.numberOfTouchesRequired = 2;
+    smart.cancelsTouchesInView = NO;
+    smart.delaysTouchesBegan = NO;
+    smart.delaysTouchesEnded = NO;
+    smart.delegate = self;
+    [self addGestureRecognizer:smart];
     // mouse/trackpad pointer hover -> mouseMoved
     [self addGestureRecognizer:[[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)]];
     // one-finger hold -> right click (Civ7 tutorial: "right click a destination" to move a unit)
@@ -394,16 +478,102 @@ SHIM_RESOLVE
     hold.cancelsTouchesInView = NO;  // touches keep flowing; touchesEnded stays the only other left-up source
     [self addGestureRecognizer:hold];
 }
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    // pinch, rotation and the two-finger pan often start together.
+    if ([gestureRecognizer isKindOfClass:UITapGestureRecognizer.class] ||
+        [otherGestureRecognizer isKindOfClass:UITapGestureRecognizer.class]) return NO;
+    return YES;
+}
+
+- (void)endPanAt:(CGPoint)p {
+    if (!self.panActive) return;
+    self.panActive = NO;
+    NSEvent *e = [self eventOfType:NSEventTypeLeftMouseUp at:p];
+    ShimDispatch(e);
+}
+
 - (void)scroll:(UIPanGestureRecognizer *)g {
-    CGPoint d = [g translationInView:self];
+    CGPoint loc = [g locationInView:self];
     [g setTranslation:CGPointZero inView:self];
-    NSEvent *e = [self eventOfType:NSEventTypeScrollWheel at:[g locationInView:self]];
+    if (self.pinching || self.rotating) {
+        [self endPanAt:loc];
+        return;
+    }
+    if (ShimTouchMapMode()) {
+        if (g.state == UIGestureRecognizerStateBegan) {
+            self.panActive = YES;
+            NSEvent *e = [self eventOfType:NSEventTypeLeftMouseDown at:loc];
+            e.clickCount = 1;
+            ShimDispatch(e);
+        } else if (g.state == UIGestureRecognizerStateChanged) {
+            if (self.panActive) {
+                NSEvent *e = [self eventOfType:NSEventTypeLeftMouseDragged at:loc];
+                ShimDispatch(e);
+            }
+        } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed) {
+            [self endPanAt:loc];
+        }
+        return;
+    }
+    CGPoint d = [g translationInView:self];
+    NSEvent *e = [self eventOfType:NSEventTypeScrollWheel at:loc];
     CGFloat s = self.traitCollection.displayScale;
     if (s <= 0) s = 2.0;
     e.scrollingDeltaX = e.deltaX = d.x * s / 4;
     e.scrollingDeltaY = e.deltaY = d.y * s / 4;
     e.hasPreciseScrollingDeltas = YES;
     ShimDispatch(e);
+}
+
+- (void)pinch:(UIPinchGestureRecognizer *)g {
+    CGPoint p = [g locationInView:self];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.pinching = YES;
+        self.lastPinchScale = g.scale;
+        [self endPanAt:p];
+        return;
+    }
+    CGFloat delta = g.scale - self.lastPinchScale;
+    self.lastPinchScale = g.scale;
+    if (delta != 0.0) {
+        if (ShimTouchMapMode()) {
+            NSEvent *e = [self eventOfType:NSEventTypeScrollWheel at:p];
+            e.scrollingDeltaX = e.deltaX = 0;
+            e.scrollingDeltaY = e.deltaY = delta * 80.0;
+            e.hasPreciseScrollingDeltas = YES;
+            ShimDispatch(e);
+        } else {
+            NSEvent *e = [self eventOfType:NSEventTypeMagnify at:p];
+            e.magnification = delta;
+            ShimDispatch(e);
+        }
+    }
+    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed)
+        self.pinching = NO;
+}
+
+- (void)rotate:(UIRotationGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.rotating = YES;
+        self.lastRotation = g.rotation;
+        [self endPanAt:[g locationInView:self]];
+        return;
+    }
+    CGFloat delta = (g.rotation - self.lastRotation) * 180.0 / M_PI;
+    self.lastRotation = g.rotation;
+    if (delta != 0.0) {
+        NSEvent *e = [self eventOfType:NSEventTypeRotate at:[g locationInView:self]];
+        e.rotation = (float)delta;
+        ShimDispatch(e);
+    }
+    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed)
+        self.rotating = NO;
+}
+
+- (void)smartMagnify:(UITapGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateEnded) return;
+    ShimDispatch([self eventOfType:NSEventTypeSmartMagnify at:[g locationInView:self]]);
 }
 - (void)hover:(UIHoverGestureRecognizer *)g {
     ShimDispatch([self eventOfType:NSEventTypeMouseMoved at:[g locationInView:self]]);
@@ -415,9 +585,13 @@ SHIM_RESOLVE
     self.longPressFired = YES;
     NSLog(@"SHIM long-press right click at %.1f,%.1f", p.x, p.y);
     // close the left press touchesBegan started, then fire a full right click at the hold point
-    NSEvent *e = [self eventOfType:NSEventTypeLeftMouseUp at:p];
-    e.clickCount = 1;
-    ShimDispatch(e);
+    if (self.leftDown) {
+        self.leftDown = NO;
+        NSEvent *e = [self eventOfType:NSEventTypeLeftMouseUp at:p];
+        e.clickCount = 1;
+        ShimDispatch(e);
+    }
+    NSEvent *e;
     e = [self eventOfType:NSEventTypeRightMouseDown at:p];
     e.clickCount = 1;
     e.buttonNumber = 1;  // AppKit reports the right button as button 1
@@ -543,8 +717,12 @@ SHIM_RESOLVE
         case NSEventTypeRightMouseDown: sel = @selector(rightMouseDown:); break;
         case NSEventTypeRightMouseUp: sel = @selector(rightMouseUp:); break;
         case NSEventTypeLeftMouseDragged: sel = @selector(mouseDragged:); break;
+        case NSEventTypeRightMouseDragged: sel = @selector(rightMouseDragged:); break;
         case NSEventTypeMouseMoved: sel = @selector(mouseMoved:); break;
         case NSEventTypeScrollWheel: sel = @selector(scrollWheel:); break;
+        case NSEventTypeMagnify: sel = @selector(magnifyWithEvent:); break;
+        case NSEventTypeRotate: sel = @selector(rotateWithEvent:); break;
+        case NSEventTypeSmartMagnify: sel = @selector(smartMagnifyWithEvent:); break;
         case NSEventTypeKeyDown: sel = @selector(keyDown:); break;
         case NSEventTypeKeyUp: sel = @selector(keyUp:); break;
         case NSEventTypeFlagsChanged: sel = @selector(flagsChanged:); break;

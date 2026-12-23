@@ -220,6 +220,9 @@ def main():
                          "com.apple.developer.kernel.increased-memory-limit")
     ap.add_argument("--redirect", action="append", default=[], metavar="PATH_PART=HOME_REL",
                     help="rewrite file paths containing PATH_PART to <home>/HOME_REL (e.g. /Resources/Packages=Documents/packages)")
+    ap.add_argument("--touch-gestures", choices=("native", "map"), default="native",
+                    help="iPad touch gesture events the AppKit shim emits: native trackpad-like events, "
+                         "or map pinch to the mouse wheel and two-finger drag to a left-button drag")
     a = ap.parse_args()
     out = os.path.abspath(a.out_app)
     TMP = os.path.dirname(out)
@@ -372,7 +375,7 @@ def main():
     plist.update(CFBundleDisplayName=mac_plist.get("CFBundleDisplayName") or mac_plist.get("CFBundleName") or exe)
     plist.pop("SHIMShrinkReservations", None)
     plist.update(CFBundleExecutable=exe, CFBundleIdentifier=a.bundle_id, SHIMMacRoot=MAC_ROOT, SHIMBlockNetwork=not a.allow_network, SHIMBoundedReservations=a.bounded_reservations, MetalHudEnabled=not a.no_metal_hud, SHIMControllerReplay=not a.no_controller_replay,
-                 SHIMPathRedirects=dict(r.split("=", 1) for r in a.redirect))
+                 SHIMPathRedirects=dict(r.split("=", 1) for r in a.redirect), SHIMTouchGestures=a.touch_gestures)
     if os.environ.get("SHIM_NO_EARLY_METAL"):  # experiment: skip the shim's startup Metal device
         plist["SHIMNoEarlyMetal"] = True
     if a.trace:
