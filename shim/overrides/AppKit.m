@@ -233,6 +233,7 @@ static BOOL ShimTouchMapMode(void) {
 @property (nonatomic) BOOL pinching;
 @property (nonatomic) BOOL rotating;
 @property (nonatomic) BOOL panActive;
+@property (nonatomic) BOOL panDown;
 @property (nonatomic) CGFloat lastPinchScale;
 @property (nonatomic) CGFloat lastRotation;
 @end
@@ -489,6 +490,8 @@ SHIM_RESOLVE
 - (void)endPanAt:(CGPoint)p {
     if (!self.panActive) return;
     self.panActive = NO;
+    if (!self.panDown) return;
+    self.panDown = NO;
     NSEvent *e = [self eventOfType:NSEventTypeLeftMouseUp at:p];
     ShimDispatch(e);
 }
@@ -502,12 +505,18 @@ SHIM_RESOLVE
     }
     if (ShimTouchMapMode()) {
         if (g.state == UIGestureRecognizerStateBegan) {
+            // do not send mouseDown until the pan really moves: a pinch that
+            // begins at the same moment must not become a click at the pinch point
             self.panActive = YES;
-            NSEvent *e = [self eventOfType:NSEventTypeLeftMouseDown at:loc];
-            e.clickCount = 1;
-            ShimDispatch(e);
+            self.panDown = NO;
         } else if (g.state == UIGestureRecognizerStateChanged) {
             if (self.panActive) {
+                if (!self.panDown) {
+                    self.panDown = YES;
+                    NSEvent *down = [self eventOfType:NSEventTypeLeftMouseDown at:loc];
+                    down.clickCount = 1;
+                    ShimDispatch(down);
+                }
                 NSEvent *e = [self eventOfType:NSEventTypeLeftMouseDragged at:loc];
                 ShimDispatch(e);
             }
