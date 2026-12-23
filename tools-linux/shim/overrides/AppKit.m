@@ -6,6 +6,7 @@
 #import <GameController/GameController.h>
 #import <sys/mman.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CADisplayLink.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <crt_externs.h>
@@ -19,6 +20,24 @@ __attribute__((visibility("default"))) NSString *const NSApplicationWillFinishLa
 
 static NSMutableArray<NSWindow *> *gWindows;
 static UIViewController *gRootVC;
+static UIWindow *gWindow;
+
+static CGRect ShimScreenBounds(void) {
+    if (gWindow) {
+        CGRect b = gWindow.bounds;
+        if (b.size.width > 0 && b.size.height > 0) return b;
+    }
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        UIWindow *w = ws.keyWindow ?: ws.windows.firstObject;
+        CGRect b = w ? w.bounds : ws.coordinateSpace.bounds;
+        if (b.size.width > 0 && b.size.height > 0) return b;
+    }
+    CGRect b = UIScreen.mainScreen.bounds;
+    if (b.size.width > 0 && b.size.height > 0) return b;
+    return CGRectMake(0, 0, 1376, 1032);
+}
 
 static id ShimMissing(id self, SEL _cmd, ...) { return nil; }
 static id ShimMissingInit(id self, SEL _cmd, ...) { return self; }  // a nil init would drop the object
@@ -367,10 +386,12 @@ static void ShimAttach(NSWindow *w) {
     if (!gRootVC || !w.contentView || ![gWindows containsObject:w]) return;
     UIView *v = w.contentView.hostView;
     if (v.superview == gRootVC.view) return;
-    v.frame = gRootVC.view.bounds;
+    CGRect bounds = ShimScreenBounds();
+    v.frame = bounds;
     v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [gRootVC.view addSubview:v];
-    w.frame = gRootVC.view.bounds;  // a Mac window becomes the whole screen
+    w.contentView.frame = bounds;
+    w.frame = bounds;  // a Mac window becomes the whole screen
     ShimNotify(w, @"DidResize");
     ShimNotify(w, @"DidBecomeMain");
     ShimNotify(w, @"DidBecomeKey");
@@ -380,6 +401,8 @@ static void ShimAttach(NSWindow *w) {
 SHIM_RESOLVE
 - (instancetype)initWithContentRect:(CGRect)rect styleMask:(NSUInteger)style backing:(NSUInteger)backing defer:(BOOL)defer {
     if ((self = [super init])) {
+        static int n; if (n++ < 4) NSLog(@"SHIM NSWindow init rect %g x %g", rect.size.width, rect.size.height);
+        if (rect.size.width < 1 || rect.size.height < 1) rect = ShimScreenBounds();
         _frame = rect;
         self.contentView = [[NSView alloc] initWithFrame:rect];
     }
@@ -462,7 +485,7 @@ SHIM_RESOLVE
 SHIM_RESOLVE
 + (instancetype)mainScreen { static NSScreen *s; if (!s) s = [NSScreen new]; return s; }
 + (NSArray *)screens { return @[[self mainScreen]]; }
-- (CGRect)frame { return gRootVC ? gRootVC.view.bounds : CGRectMake(0, 0, 1376, 1032); }
+- (CGRect)frame { CGRect b = ShimScreenBounds(); static int n; if (n++ < 4) NSLog(@"SHIM NSScreen frame %g x %g", b.size.width, b.size.height); return b; }
 - (CGRect)visibleFrame { return [self frame]; }
 - (NSDictionary *)deviceDescription { return @{@"NSScreenNumber": @1, @"NSDeviceSize": [NSValue valueWithCGSize:[self frame].size]}; }
 - (NSString *)localizedName { return @"iPad"; }
@@ -756,6 +779,40 @@ static NSUInteger ShimMacModifiers(UIKeyModifierFlags f) {
 @implementation ShimAppDelegate
 @end
 
+// ProMotion: iOS only raises an app's render cadence above 60 Hz when the app
+// supplies a preferred frame rate range through an active CADisplayLink (or a
+// CAAnimation); Info.plist and AppOptions alone do nothing on iPad. The game has
+// no display link of its own, so ask for the screen's maximum refresh rate here.
+// https://developer.apple.com/documentation/quartzcore/optimizing-iphone-and-ipad-apps-to-support-promotion-displays
+@interface ShimPromotionRequester : NSObject
+@end
+@implementation ShimPromotionRequester
+- (void)shimTick:(CADisplayLink *)link {
+    static int ticks;
+    ticks++;
+    if (ticks <= 2 || ticks % 300 == 0)
+        NSLog(@"SHIM ProMotion tick %d duration=%.5f target=%.3f", ticks, link.duration, link.targetTimestamp);
+}
+@end
+
+static CADisplayLink *gProMotionLink;
+static ShimPromotionRequester *gProMotionRequester;
+static void ShimRequestHighRefreshRate(UIWindowScene *scene) {
+    if (gProMotionLink) return;
+    UIScreen *screen = scene.screen;
+    NSInteger maxFPS = screen.maximumFramesPerSecond;
+    NSLog(@"SHIM ProMotion screen maxFPS=%ld bounds=%@", (long)maxFPS, NSStringFromCGRect(screen.bounds));
+    if (maxFPS <= 60) return;
+    gProMotionRequester = [ShimPromotionRequester new];
+    CADisplayLink *link = [CADisplayLink displayLinkWithTarget:gProMotionRequester selector:@selector(shimTick:)];
+    link.preferredFrameRateRange = CAFrameRateRangeMake(60, maxFPS, maxFPS);
+    [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    gProMotionLink = link;
+    NSLog(@"SHIM ProMotion link added range=%.0f..%.0f preferred=%.0f",
+          link.preferredFrameRateRange.minimum, link.preferredFrameRateRange.maximum,
+          link.preferredFrameRateRange.preferred);
+}
+
 @interface ShimSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @end
@@ -763,11 +820,13 @@ static NSUInteger ShimMacModifiers(UIKeyModifierFlags f) {
 @implementation ShimSceneDelegate
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    gWindow = self.window;
     gRootVC = [ShimViewController new];
     gRootVC.view.backgroundColor = UIColor.blackColor;
     self.window.rootViewController = gRootVC;
     [self.window makeKeyAndVisible];
     for (NSWindow *w in gWindows) ShimAttach(w);
+    ShimRequestHighRefreshRate((UIWindowScene *)scene);
 
     static BOOL launched;
     if (launched) return;
@@ -865,4 +924,14 @@ SHIM_RESOLVE
     NSLog(@"SHIM NSAlert runModal: %@ | %@", self.messageText, self.informativeText);
     return 1000;  // NSAlertFirstButtonReturn
 }
+@end
+
+// MARK: AGXG17GDevice / MTLDevice macOS-only properties
+// DoGraphicsDeviceSelection asks for these; iOS MTLDevice/AGX device doesn't implement them.
+@implementation NSObject (ShimMTLDeviceMacOnly)
+- (BOOL)isHeadless { return NO; }
+- (BOOL)isLowPower { return NO; }
+- (BOOL)isRemovable { return NO; }
+- (BOOL)hasUnifiedMemory { return YES; }
+- (uint64_t)recommendedMaxWorkingSetSize { return 4ULL * 1024 * 1024 * 1024; }
 @end

@@ -40,12 +40,36 @@ static const char *utils_ui_language(void *self) { (void)self; return "english";
 static const char *apps_game_language(void *self) { (void)self; return "english"; }
 static uint64_t apps_is_subscribed(void *self) { (void)self; return 1; }
 
+/* --- SteamInput006 string/glyph accessors --- */
+static const char *input_glyph_svg(void *self, uint64_t origin, uint64_t flags)
+{
+    (void)self; (void)origin; (void)flags;
+    return "";
+}
+static const char *input_glyph_png(void *self, uint64_t origin, uint64_t size,
+                                    uint64_t flags)
+{
+    (void)self; (void)origin; (void)size; (void)flags;
+    return "";
+}
+static const char *input_string_action(void *self, uint64_t origin)
+{
+    (void)self; (void)origin;
+    return "";
+}
+static const char *input_string_handle(void *self, uint64_t handle)
+{
+    (void)self; (void)handle;
+    return "";
+}
+
 /* Non-const vtables, filled by the constructor below. */
 static uintptr_t vt_default[VT_SLOTS];
 static uintptr_t vt_user[VT_SLOTS];
 static uintptr_t vt_friends[VT_SLOTS];
 static uintptr_t vt_utils[VT_SLOTS];
 static uintptr_t vt_apps[VT_SLOTS];
+static uintptr_t vt_input[VT_SLOTS];
 
 __attribute__((constructor))
 static void steam_stub_init(void)
@@ -57,6 +81,7 @@ static void steam_stub_init(void)
         vt_friends[i] = (uintptr_t)zero_stub;
         vt_utils[i] = (uintptr_t)zero_stub;
         vt_apps[i] = (uintptr_t)zero_stub;
+        vt_input[i] = (uintptr_t)zero_stub;
     }
     /* SteamUser023: 1=BLoggedOn, 2=GetSteamID, 3=GetPlayerSteamLevel */
     vt_user[1] = (uintptr_t)user_blogged_on;
@@ -72,6 +97,14 @@ static void steam_stub_init(void)
     /* STEAMAPPS_INTERFACE_VERSION008: 4=GetCurrentGameLanguage, 6=BIsSubscribedApp */
     vt_apps[4] = (uintptr_t)apps_game_language;
     vt_apps[6] = (uintptr_t)apps_is_subscribed;
+    /* SteamInput006 string/glyph methods return paths/names, never NULL. */
+    vt_input[19] = (uintptr_t)input_string_handle; /* GetStringForDigitalActionName */
+    vt_input[23] = (uintptr_t)input_glyph_png;     /* GetGlyphPNGForActionOrigin */
+    vt_input[24] = (uintptr_t)input_glyph_svg;     /* GetGlyphSVGForActionOrigin */
+    vt_input[26] = (uintptr_t)input_string_action; /* GetStringForActionOrigin */
+    vt_input[27] = (uintptr_t)input_string_handle; /* GetStringForAnalogActionName */
+    vt_input[40] = (uintptr_t)input_string_action; /* GetStringForXboxOrigin */
+    vt_input[41] = (uintptr_t)input_string_action; /* GetGlyphForXboxOrigin */
     fprintf(stderr, "SHIM steam: stub loaded (offline)\n");
 }
 
@@ -88,7 +121,7 @@ static const struct steam_iface steam_ifaces[] = {
     { "SteamUtils010", vt_utils },
     { "STEAMAPPS_INTERFACE_VERSION008", vt_apps },
     { "STEAMUGC_INTERFACE_VERSION021", vt_default },
-    { "SteamInput006", vt_default },
+    { "SteamInput006", vt_input },
     { "SteamController008", vt_default },
     { "STEAMUSERSTATS_INTERFACE_VERSION013", vt_default },
 };

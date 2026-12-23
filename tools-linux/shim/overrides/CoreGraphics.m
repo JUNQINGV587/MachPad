@@ -32,12 +32,14 @@ EXPORT CGDirectDisplayID CGMainDisplayID(void) { return kShimDisplay; }
 EXPORT CGDisplayModeRef CGDisplayCopyDisplayMode(CGDirectDisplayID d) { return &gMode; }
 EXPORT CFArrayRef CGDisplayCopyAllDisplayModes(CGDirectDisplayID d, CFDictionaryRef options) {
     const void *modes[] = { &gMode };
-    return CFArrayCreate(NULL, modes, 1, NULL);  // non-CF elements: no retain/release callbacks
+    CFArrayRef arr = CFArrayCreate(NULL, modes, 1, NULL);  // non-CF elements: no retain/release callbacks
+    static int n; if (n++ < 4) NSLog(@"SHIM CG CopyAllDisplayModes count=%ld", arr ? (long)CFArrayGetCount(arr) : -1L);
+    return arr;
 }
 EXPORT void CGDisplayModeRelease(CGDisplayModeRef m) {}
 EXPORT CGDisplayModeRef CGDisplayModeRetain(CGDisplayModeRef m) { return m; }
-EXPORT size_t CGDisplayModeGetWidth(CGDisplayModeRef m) { return ScreenPixels().width / 2; }   // points
-EXPORT size_t CGDisplayModeGetHeight(CGDisplayModeRef m) { return ScreenPixels().height / 2; }
+EXPORT size_t CGDisplayModeGetWidth(CGDisplayModeRef m) { size_t v = ScreenPixels().width / 2; static int n; if (n++ < 4) NSLog(@"SHIM CG ModeGetWidth %zu", v); return v; }   // points
+EXPORT size_t CGDisplayModeGetHeight(CGDisplayModeRef m) { size_t v = ScreenPixels().height / 2; static int n; if (n++ < 4) NSLog(@"SHIM CG ModeGetHeight %zu", v); return v; }
 EXPORT size_t CGDisplayModeGetPixelWidth(CGDisplayModeRef m) { return ScreenPixels().width; }
 EXPORT size_t CGDisplayModeGetPixelHeight(CGDisplayModeRef m) { return ScreenPixels().height; }
 EXPORT double CGDisplayModeGetRefreshRate(CGDisplayModeRef m) { return gHz; }
@@ -49,7 +51,7 @@ EXPORT int32_t CGAssociateMouseAndMouseCursorPosition(int connected) { return 0;
 EXPORT int CGDisplayIsBuiltin(CGDirectDisplayID d) { return 1; }
 EXPORT int CGDisplayIsInMirrorSet(CGDirectDisplayID d) { return 0; }
 EXPORT int CGDisplayModeIsUsableForDesktopGUI(CGDisplayModeRef m) { return 1; }
-EXPORT uint32_t CGDisplayModeGetIOFlags(CGDisplayModeRef m) { return 0x3; }  // valid + safe
+EXPORT uint32_t CGDisplayModeGetIOFlags(CGDisplayModeRef m) { uint32_t f = 0x3u | (1u << 25); static int n; if (n++ < 4) NSLog(@"SHIM CG ModeGetIOFlags 0x%x", f); return f; }  // valid + safe + usable-for-GUI (bit 25; game checks it)
 EXPORT uint32_t CGDisplayVendorNumber(CGDirectDisplayID d) { return 0x610; }  // Apple
 EXPORT uint32_t CGDisplayModelNumber(CGDirectDisplayID d) { return 1; }
 EXPORT uint32_t CGDisplaySerialNumber(CGDirectDisplayID d) { return 1; }

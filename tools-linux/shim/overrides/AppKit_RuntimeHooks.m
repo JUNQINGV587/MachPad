@@ -189,7 +189,7 @@ static void ShimAbsorbMissing(Class c) {
 // MARK: Metal default library lives in the Mac tree (Mac/Contents/Resources/default.metallib),
 // falling back to the migrated ~/Documents/Resources copy for small packages.
 
-static id<MTLLibrary> ShimMacDefaultLibrary(id<MTLDevice> device) {
+static __attribute__((ns_returns_retained)) id<MTLLibrary> ShimMacDefaultLibrary(id<MTLDevice> device) {
     NSString *path = [ShimResourcesDirectory() stringByAppendingPathComponent:@"default.metallib"];
     if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
         // Not in the resource directory: keep the old behavior and try the Mac tree path anyway.
@@ -200,11 +200,11 @@ static id<MTLLibrary> ShimMacDefaultLibrary(id<MTLDevice> device) {
     NSLog(@"SHIM Metal default library %@ -> %@ %@", path.lastPathComponent, lib ? @"loaded" : @"FAILED", err ?: @"");
     return lib;
 }
-static id ShimNewDefaultLibrary(id self, SEL _cmd) { return ShimMacDefaultLibrary(self); }
-static id ShimNewDefaultLibraryWithBundle(id self, SEL _cmd, NSBundle *bundle, NSError **error) { return ShimMacDefaultLibrary(self); }
+static __attribute__((ns_returns_retained)) id ShimNewDefaultLibrary(id self, SEL _cmd) { return ShimMacDefaultLibrary(self); }
+static __attribute__((ns_returns_retained)) id ShimNewDefaultLibraryWithBundle(id self, SEL _cmd, NSBundle *bundle, NSError **error) { return ShimMacDefaultLibrary(self); }
 
 static IMP gNewFunction;
-static id ShimNewFunctionWithName(id self, SEL _cmd, NSString *name) {
+static __attribute__((ns_returns_retained)) id ShimNewFunctionWithName(id self, SEL _cmd, NSString *name) {
     id f = ((id (*)(id, SEL, id))gNewFunction)(self, _cmd, name);
     if (!f) NSLog(@"SHIM Metal function not found: %@ in %@", name, [self label] ?: self);
     return f;
@@ -212,7 +212,7 @@ static id ShimNewFunctionWithName(id self, SEL _cmd, NSString *name) {
 
 // Log Metal shader-library and function creation failures (Mac-built shaders on iOS).
 static IMP gLibData, gLibURL, gFnConst, gFnDesc;
-static id ShimLibData(id self, SEL _cmd, dispatch_data_t data, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimLibData(id self, SEL _cmd, dispatch_data_t data, NSError **error) {
     NSError *e = nil;
     id lib = ((id (*)(id, SEL, id, NSError **))gLibData)(self, _cmd, data, &e);
     // Older Mac metallibs (format v4, e.g. No Man's Sky) are refused on iOS while newer ones load.
@@ -242,21 +242,21 @@ static id ShimLibData(id self, SEL _cmd, dispatch_data_t data, NSError **error) 
     if (error) *error = e;
     return lib;
 }
-static id ShimLibURL(id self, SEL _cmd, NSURL *url, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimLibURL(id self, SEL _cmd, NSURL *url, NSError **error) {
     NSError *e = nil;
     id lib = ((id (*)(id, SEL, id, NSError **))gLibURL)(self, _cmd, url, &e);
     NSLog(@"SHIM Metal newLibraryWithURL %@ -> %@ %@", url.lastPathComponent, lib ? @"ok" : @"FAILED", e ?: @"");
     if (error) *error = e;
     return lib;
 }
-static id ShimFnConst(id self, SEL _cmd, NSString *name, id values, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimFnConst(id self, SEL _cmd, NSString *name, id values, NSError **error) {
     NSError *e = nil;
     id f = ((id (*)(id, SEL, id, id, NSError **))gFnConst)(self, _cmd, name, values, &e);
     if (!f) NSLog(@"SHIM Metal newFunctionWithName:%@ constantValues FAILED: %@", name, e);
     if (error) *error = e;
     return f;
 }
-static id ShimFnDesc(id self, SEL _cmd, id desc, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimFnDesc(id self, SEL _cmd, id desc, NSError **error) {
     NSError *e = nil;
     id f = ((id (*)(id, SEL, id, NSError **))gFnDesc)(self, _cmd, desc, &e);
     if (!f) NSLog(@"SHIM Metal newFunctionWithDescriptor:%@ FAILED: %@", [desc name], e);
@@ -273,21 +273,21 @@ static BOOL ShimSupportsFamily(id self, SEL _cmd, MTLGPUFamily family) {
 }
 
 static IMP gLibFile, gLibSource, gC4Lib;
-static id ShimLibFile(id self, SEL _cmd, NSString *path, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimLibFile(id self, SEL _cmd, NSString *path, NSError **error) {
     NSError *e = nil;
     id lib = ((id (*)(id, SEL, id, NSError **))gLibFile)(self, _cmd, path, &e);
     NSLog(@"SHIM Metal newLibraryWithFile %@ -> %@ %@", path, lib ? @"ok" : @"FAILED", e ?: @"");
     if (error) *error = e;
     return lib;
 }
-static id ShimLibSource(id self, SEL _cmd, NSString *src, id opts, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimLibSource(id self, SEL _cmd, NSString *src, id opts, NSError **error) {
     NSError *e = nil;
     id lib = ((id (*)(id, SEL, id, id, NSError **))gLibSource)(self, _cmd, src, opts, &e);
     NSLog(@"SHIM Metal newLibraryWithSource (%lu chars) -> %@ %@", (unsigned long)src.length, lib ? @"ok" : @"FAILED", e ?: @"");
     if (error) *error = e;
     return lib;
 }
-static id ShimC4Lib(id self, SEL _cmd, id desc, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimC4Lib(id self, SEL _cmd, id desc, NSError **error) {
     NSError *e = nil;
     id lib = ((id (*)(id, SEL, id, NSError **))gC4Lib)(self, _cmd, desc, &e);
     NSLog(@"SHIM Metal MTL4Compiler newLibraryWithDescriptor %@ -> %@ %@", [desc name], lib ? @"ok" : @"FAILED", e ?: @"");
@@ -305,13 +305,13 @@ static NSUInteger ShimFixOptions(NSUInteger options, const char *where) {
     return (options & ~MTLResourceStorageModeMask) | MTLResourceStorageModeShared;
 }
 static IMP gBufLen, gBufBytes, gBufNoCopy, gTexSetMode, gTexSetOpts, gHeapSetMode, gHeapSetOpts;
-static id ShimBufLen(id self, SEL _cmd, NSUInteger len, NSUInteger opts) {
+static __attribute__((ns_returns_retained)) id ShimBufLen(id self, SEL _cmd, NSUInteger len, NSUInteger opts) {
     return ((id (*)(id, SEL, NSUInteger, NSUInteger))gBufLen)(self, _cmd, len, ShimFixOptions(opts, "newBufferWithLength"));
 }
-static id ShimBufBytes(id self, SEL _cmd, const void *p, NSUInteger len, NSUInteger opts) {
+static __attribute__((ns_returns_retained)) id ShimBufBytes(id self, SEL _cmd, const void *p, NSUInteger len, NSUInteger opts) {
     return ((id (*)(id, SEL, const void *, NSUInteger, NSUInteger))gBufBytes)(self, _cmd, p, len, ShimFixOptions(opts, "newBufferWithBytes"));
 }
-static id ShimBufNoCopy(id self, SEL _cmd, void *p, NSUInteger len, NSUInteger opts, id dealloc) {
+static __attribute__((ns_returns_retained)) id ShimBufNoCopy(id self, SEL _cmd, void *p, NSUInteger len, NSUInteger opts, id dealloc) {
     return ((id (*)(id, SEL, void *, NSUInteger, NSUInteger, id))gBufNoCopy)(self, _cmd, p, len, ShimFixOptions(opts, "newBufferWithBytesNoCopy"), dealloc);
 }
 static void ShimTexSetMode(id self, SEL _cmd, NSUInteger mode) {
