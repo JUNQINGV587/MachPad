@@ -1,0 +1,702 @@
+// MetalFX.m — Civ7 MetalFX frame-interpolation prototype (card civ7-fi-proto).
+//
+// One compiled version, three jobs:
+//   P1  probe the game's MTLFXTemporalScaler inputs (CIV7FI-P1 every 60 encodes)
+//   P2  count the game's own MetalFX Frame-Interpolator probing   (CIV7FI-P2)
+//   FI  when the switch file says ON, interpolate between the game's upscaled
+//       frames and present them ~half a frame after each real present
+//       (CIV7FI-stats every 2 s)
+//
+// Design notes (read before changing anything):
+//   * No compile-time MetalFX symbols. Every MetalFX class/selector is resolved
+//     at runtime (NSClassFromString + local protocols + objc_msgSend), so this
+//     dylib never fails to bind on an OS without MetalFX. The real framework is
+//     pulled in for the GAME's imports via -Wl,-reexport_framework MetalFX
+//     (the convert_app.py shim pattern); the app binary's MetalFX load command
+//     is rewritten to @rpath/libShim_MetalFX.dylib by the card's IPA surgery.
+//   * Color source = the game's temporal scaler outputTexture. Motion/depth come
+//     from the same scaler. The descriptor first gets the game's scaler handed
+//     to it (descriptor.scaler); if creation returns nil we retry without the
+//     scaler and feed motion/depth per frame instead. The path taken is logged.
+//   * FI work is encoded into the GAME's command buffer right after the scaler's
+//     own encode (same buffer = ordered GPU execution = no cross-queue tearing of
+//     the color input). The interpolated frame is presented between real frames:
+//     on each real present we blit the previous frame's FI output into a fresh
+//     pooled drawable and present it with afterMinimumDuration ~= half the
+//     measured frame interval.
+//   * Every failure path degrades to "no interpolated frames" (card clause G):
+//     skips are counted and reported in CIV7FI-stats, never retried in a loop,
+//     never block the game beyond one bounded blit wait.
+//   * Switch file: Documents/civ7fi.txt or
+//     "Library/Application Support/Civilization VII/civ7fi.txt"; content
+//     1/on/true/yes = ON, anything else or missing = OFF (P1/P2 still log).
+//     Re-checked every 2 s, so pushing the file toggles FI without a reinstall.
+//   * All logging via os_log %{public} (iOS redacts dynamic NSLog strings).
+
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
+#import <os/log.h>
+#import <stdatomic.h>
+
+// ---------------------------------------------------------------------------
+// Local protocol mirrors of the MetalFX API we touch. Deliberately minimal and
+// resolved at runtime; signatures copied from the iOS 27.3 SDK headers
+// (MTLFXFrameInterpolator.h / MTLFXTemporalScaler.h).
+// ---------------------------------------------------------------------------
+@protocol Civ7Drawable <NSObject>
+- (id<MTLTexture>)texture;
+@end
+
+@protocol Civ7Scaler <NSObject>
+- (id<MTLTexture>)colorTexture;
+- (id<MTLTexture>)depthTexture;
+- (id<MTLTexture>)motionTexture;
+- (id<MTLTexture>)outputTexture;
+- (id<MTLTexture>)reactiveMaskTexture;  // may be absent; guard with respondsToSelector
+- (MTLPixelFormat)outputTextureFormat;
+- (MTLPixelFormat)depthTextureFormat;
+- (MTLPixelFormat)motionTextureFormat;
+- (NSUInteger)inputWidth;
+- (NSUInteger)inputHeight;
+- (NSUInteger)outputWidth;
+- (NSUInteger)outputHeight;
+- (float)motionVectorScaleX;
+- (float)motionVectorScaleY;
+- (BOOL)isDepthReversed;
+- (void)setReset:(BOOL)reset;           // game resets its history on scene cuts
+- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)cb;
+@end
+
+@protocol Civ7FIDescriptor <NSObject>
+- (void)setColorTextureFormat:(MTLPixelFormat)f;
+- (void)setOutputTextureFormat:(MTLPixelFormat)f;
+- (void)setDepthTextureFormat:(MTLPixelFormat)f;
+- (void)setMotionTextureFormat:(MTLPixelFormat)f;
+- (void)setInputWidth:(NSUInteger)w;
+- (void)setInputHeight:(NSUInteger)h;
+- (void)setOutputWidth:(NSUInteger)w;
+- (void)setOutputHeight:(NSUInteger)h;
+- (void)setRequiresPrevColorTexture:(BOOL)b;
+- (void)setScaler:(id)scaler;           // id<MTLFXFrameInterpolatableScaler>, handed the game's scaler
+- (id)newFrameInterpolatorWithDevice:(id<MTLDevice>)device;
+@end
+
+@protocol Civ7FI <NSObject>
+- (void)setColorTexture:(id<MTLTexture>)t;
+- (void)setPrevColorTexture:(id<MTLTexture>)t;
+- (void)setDepthTexture:(id<MTLTexture>)t;
+- (void)setMotionTexture:(id<MTLTexture>)t;
+- (void)setOutputTexture:(id<MTLTexture>)t;
+- (void)setMotionVectorScaleX:(float)f;
+- (void)setMotionVectorScaleY:(float)f;
+- (void)setDeltaTime:(float)f;
+- (void)setAspectRatio:(float)f;
+- (void)setShouldResetHistory:(BOOL)b;
+- (void)encodeToCommandBuffer:(id<MTLCommandBuffer>)cb;
+- (NSUInteger)outputTextureUsage;       // optional; guarded
+@end
+
+// ---------------------------------------------------------------------------
+// Logging
+// ---------------------------------------------------------------------------
+static void Civ7Log(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    os_log(OS_LOG_DEFAULT, "CIV7FI- %{public}@", s);
+}
+
+static NSString *Civ7TexInfo(id t) {
+    if (![t isKindOfClass:[NSObject class]]) return @"nil";
+    id<MTLTexture> tex = t;
+    @try {
+        return [NSString stringWithFormat:@"%lulx%lu fmt=%ld",
+                (unsigned long)tex.width, (unsigned long)tex.height, (long)tex.pixelFormat];
+    } @catch (__unused NSException *e) {
+        return @"<unreadable>";
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State (render-thread ownership unless noted; counters are atomic)
+// ---------------------------------------------------------------------------
+static id              gScaler;        // last-seen game temporal scaler (retained)
+static id<MTLDevice>   gDevice;
+static id<MTLCommandQueue> gQueue;
+static id              gFI;            // MTLFXFrameInterpolator instance
+static id<MTLTexture>  gFiTex;         // our private FI output texture
+static MTLPixelFormat  gFiTFmt;
+static NSUInteger      gFiW, gFiH;     // dimensions gFiTex was created for
+static BOOL            gSwitchOn = NO;
+static BOOL            gFiDead = NO;   // creation failed; stop trying this session
+static BOOL            gWantPrevCopy = NO; // fallback: we keep our own prev-color copies
+static id<MTLTexture>  gPrevA, gPrevB;
+static BOOL            gPrevTurn = NO;
+static BOOL            gPendingReset = NO;
+static id<MTLCommandBuffer> gLastGameCb;    // game command buffer that carried the last FI encode
+static CFAbsoluteTime  gLastPresentT;
+static CFAbsoluteTime  gLastEncT;
+static BOOL            gSelfMaking = NO;   // we are inside our own newFrameInterpolator call
+static BOOL            gFirstFmtMismatchLogged = NO;
+
+static atomic_uint gEncCalls, gRealPresents, gInterpPresents;
+static atomic_uint gP2SupDev, gP2SupM4, gP2NewFI, gP2NewFIRetNil;
+static atomic_uint gSkipPending, gSkipNoDr, gSkipSize, gSkipNoCb;
+static atomic_ullong gBlitUs;
+static atomic_uint gCbPresentFired;   // presents observed on the game command buffer's class
+static atomic_uint gInPresent;        // re-entrancy guard (layer <-> cb hook chain)
+
+// Saved original IMPs
+static IMP gEncOrig, gResetOrig, gPresentOrig, gPresentMinOrig,
+          gSupDevOrig, gSupM4Orig, gNewFIOrig;
+static IMP gCbPresentOrig, gCbPresentAtOrig, gCbPresentMinOrig, gNextDrawableOrig;
+static BOOL gCbHookDone;              // cmbuffer class hooks already installed
+static id gGameLayer;                 // the game's CAMetalLayer (captured via nextDrawable)
+static void Civ7PresentCommon(id layer, id drawable);  // fwd: cb hooks below call it
+
+// ---------------------------------------------------------------------------
+// Switch file
+// ---------------------------------------------------------------------------
+static NSArray<NSString *> *Civ7SwitchCandidates(void) {
+    NSString *home = NSHomeDirectory();
+    return @[
+        [home stringByAppendingPathComponent:@"Documents/civ7fi.txt"],
+        [home stringByAppendingPathComponent:@"Library/Application Support/Civilization VII/civ7fi.txt"],
+    ];
+}
+
+// Returns 1=ON, 0=OFF, -1=no file. Fills *path with the first existing candidate.
+static int Civ7ReadSwitch(NSString **path) {
+    for (NSString *p in Civ7SwitchCandidates()) {
+        NSString *s = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+        if (!s) continue;
+        if (path) *path = p;
+        NSString *t = [[s stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+        return ([t isEqualToString:@"1"] || [t isEqualToString:@"on"] ||
+                [t isEqualToString:@"true"] || [t isEqualToString:@"yes"]) ? 1 : 0;
+    }
+    return -1;
+}
+
+static NSString *Civ7StateString(void) {
+    if (gSwitchOn) {
+        if (gFiDead) return @"on-but-FI-create-failed";
+        return gFI ? @"on-armed" : @"on-awaiting-first-present";
+    }
+    int r = Civ7ReadSwitch(NULL);
+    return r < 0 ? @"off-no-switch-file" : @"off-switch-content";
+}
+
+// ---------------------------------------------------------------------------
+// P1: periodic input probe of the game's temporal scaler
+// ---------------------------------------------------------------------------
+static void Civ7P1Log(unsigned long n) {
+    id s = gScaler;
+    if (!s) return;
+    id<Civ7Scaler> sc = s;
+    id mask = nil;
+    if ([sc respondsToSelector:@selector(reactiveMaskTexture)]) mask = [sc reactiveMaskTexture];
+    Civ7Log(@"P1 enc#%lu scaler=%@ in=%lulx%lu out=%lulx%lu outTex=[%@] motion=[%@] depth=[%@] mask=[%@] "
+            @"depthReversed=%d mvScale=(%.3f,%.3f)",
+            n, NSStringFromClass([s class]),
+            (unsigned long)sc.inputWidth, (unsigned long)sc.inputHeight,
+            (unsigned long)sc.outputWidth, (unsigned long)sc.outputHeight,
+            Civ7TexInfo([sc respondsToSelector:@selector(outputTexture)] ? [sc outputTexture] : nil),
+            Civ7TexInfo([sc respondsToSelector:@selector(motionTexture)] ? [sc motionTexture] : nil),
+            Civ7TexInfo([sc respondsToSelector:@selector(depthTexture)] ? [sc depthTexture] : nil),
+            Civ7TexInfo(mask),
+            [sc respondsToSelector:@selector(isDepthReversed)] ? (int)[sc isDepthReversed] : -1,
+            [sc respondsToSelector:@selector(motionVectorScaleX)] ? [sc motionVectorScaleX] : 0.0f,
+            [sc respondsToSelector:@selector(motionVectorScaleY)] ? [sc motionVectorScaleY] : 0.0f);
+}
+
+// ---------------------------------------------------------------------------
+// FI creation (lazy; first real present, so we know the layer's pixel format)
+// ---------------------------------------------------------------------------
+static void Civ7FIteardown(void) {
+    gFI = nil;
+    gFiTex = nil;
+    gLastGameCb = nil;
+    gPrevA = gPrevB = nil;
+}
+
+static void Civ7FIEnsure(id layer) {
+    if (gFiDead || gFI) return;
+    if (!gSwitchOn) return;
+    id s = gScaler;
+    if (!s || !gDevice || !gQueue) return;
+    id<Civ7Scaler> sc = s;
+    NSUInteger outW = sc.outputWidth, outH = sc.outputHeight;
+    if (outW == 0 || outH == 0) return;  // not configured yet
+
+    Class descCls = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
+    if (!descCls) {
+        Civ7Log(@"FI create FAILED: MTLFXFrameInterpolatorDescriptor class missing");
+        gFiDead = YES;
+        return;
+    }
+    // Presentation format wins for our output texture: the interpolated frame is
+    // blitted straight into a pooled drawable, so it must match the layer format.
+    MTLPixelFormat outFmt = (MTLPixelFormat)sc.outputTextureFormat;
+    @try {
+        MTLPixelFormat lf = [(id)layer pixelFormat];
+        if (lf != 0) outFmt = lf;  // 0 == MTLPixelFormatInvalid
+    } @catch (__unused NSException *e) {}
+
+    id desc = [[descCls alloc] init];
+    id<Civ7FIDescriptor> d = desc;
+    [d setColorTextureFormat:(MTLPixelFormat)sc.outputTextureFormat];  // color in = scaler output
+    [d setOutputTextureFormat:outFmt];
+    [d setDepthTextureFormat:(MTLPixelFormat)sc.depthTextureFormat];
+    [d setMotionTextureFormat:(MTLPixelFormat)sc.motionTextureFormat];
+    id<MTLTexture> mt = [sc respondsToSelector:@selector(motionTexture)] ? [sc motionTexture] : nil;
+    id<MTLTexture> dt = [sc respondsToSelector:@selector(depthTexture)] ? [sc depthTexture] : nil;
+    NSUInteger inW = mt ? (NSUInteger)mt.width : (dt ? (NSUInteger)dt.width : (NSUInteger)sc.inputWidth);
+    NSUInteger inH = mt ? (NSUInteger)mt.height : (dt ? (NSUInteger)dt.height : (NSUInteger)sc.inputHeight);
+    if (inW == 0 || inH == 0) { inW = outW; inH = outH; }
+    [d setInputWidth:inW];
+    [d setInputHeight:inH];
+    [d setOutputWidth:outW];
+    [d setOutputHeight:outH];
+    [d setRequiresPrevColorTexture:NO];  // preferred: interpolator keeps its own history
+
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    gSelfMaking = YES;
+    id fi = nil;
+    NSString *path = nil;
+    @try {
+        [d setScaler:s];  // hand the game's temporal scaler to the interpolator
+    } @catch (NSException *e) {
+        Civ7Log(@"descriptor.scaler assignment raised: %@", e.reason);
+    }
+    fi = [d newFrameInterpolatorWithDevice:gDevice];
+    if (fi) {
+        path = @"scaler-handoff";
+    } else {
+        Civ7Log(@"FI attempt 1 (descriptor.scaler=game scaler, requiresPrevColorTexture=NO) returned nil;"
+                " retrying without scaler (per-frame motion/depth + own prev-color copies)");
+        [d setScaler:nil];
+        fi = [d newFrameInterpolatorWithDevice:gDevice];
+        if (fi) path = @"no-scaler-fallback";
+    }
+    gSelfMaking = NO;
+
+    if (!fi) {
+        Civ7Log(@"FI create FAILED both attempts; interpolated frames stay OFF this session"
+                " (P1/P2 and real rendering unaffected)");
+        gFiDead = YES;
+        return;
+    }
+    gFI = fi;
+    id<Civ7FI> fip = fi;
+
+    MTLTextureUsage usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    if ([fip respondsToSelector:@selector(outputTextureUsage)]) {
+        @try {
+            NSUInteger u = [fip outputTextureUsage];
+            if (u & 0x7) usage = u;
+        } @catch (__unused NSException *e) {}
+    }
+    MTLTextureDescriptor *td =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:outFmt width:outW height:outH mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = usage;
+    gFiTex = [gDevice newTextureWithDescriptor:td];
+    if (!gFiTex) {
+        Civ7Log(@"FI output texture allocation failed (%lulx%lu fmt=%ld)",
+                (unsigned long)outW, (unsigned long)outH, (long)outFmt);
+        gFI = nil;
+        gFiDead = YES;
+        return;
+    }
+    gFiW = outW;
+    gFiH = outH;
+    gFiTFmt = outFmt;
+    gWantPrevCopy = (path.length > 0 && ![path isEqualToString:@"scaler-handoff"]);
+    gPendingReset = YES;
+    Civ7Log(@"FI ARMED path=%@ in=%lulx%lu out=%lulx%lu colorFmt=%ld outFmt=%ld prevCopy=%@ "
+            @"camera=unset(motion-vector-driven) compileMs=%.1f",
+            path, (unsigned long)inW, (unsigned long)inH, (unsigned long)outW, (unsigned long)outH,
+            (long)(MTLPixelFormat)sc.outputTextureFormat, (long)outFmt,
+            gWantPrevCopy ? @"YES" : @"NO", (CFAbsoluteTimeGetCurrent() - t0) * 1000.0);
+}
+
+// ---------------------------------------------------------------------------
+// FI per-frame production: encoded into the GAME's command buffer, right after
+// the scaler's own encode, so GPU ordering vs the color input is guaranteed.
+// ---------------------------------------------------------------------------
+static void Civ7FIProduce(id<MTLCommandBuffer> gameCb) {
+    if (!gSwitchOn || gFiDead || !gFI || !gFiTex || !gQueue || !gameCb) return;
+    id s = gScaler;
+    if (!s) return;
+    id<Civ7Scaler> sc = s;
+    id<MTLTexture> color = [sc respondsToSelector:@selector(outputTexture)] ? [sc outputTexture] : nil;
+    if (!color) return;
+
+    id<Civ7FI> fi = gFI;
+    [fi setColorTexture:color];
+    if (gWantPrevCopy) {
+        // Fallback path: keep our own previous-color ping-pong copies.
+        if (!gPrevA) {
+            MTLTextureDescriptor *pd =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:(MTLPixelFormat)color.pixelFormat
+                                                                  width:(NSUInteger)color.width
+                                                                 height:(NSUInteger)color.height
+                                                              mipmapped:NO];
+            pd.storageMode = MTLStorageModePrivate;
+            pd.usage = MTLTextureUsageShaderRead;
+            gPrevA = [gDevice newTextureWithDescriptor:pd];
+            gPrevB = [gDevice newTextureWithDescriptor:pd];
+        }
+        if (gPrevA && gPrevB) {
+            id<MTLTexture> prev = gPrevTurn ? gPrevB : gPrevA;
+            [fi setPrevColorTexture:prev];
+        }
+    }
+    id<MTLTexture> mt = [sc respondsToSelector:@selector(motionTexture)] ? [sc motionTexture] : nil;
+    id<MTLTexture> dt = [sc respondsToSelector:@selector(depthTexture)] ? [sc depthTexture] : nil;
+    if (mt) [fi setMotionTexture:mt];
+    if (dt) [fi setDepthTexture:dt];
+    if ([sc respondsToSelector:@selector(motionVectorScaleX)]) [fi setMotionVectorScaleX:[sc motionVectorScaleX]];
+    if ([sc respondsToSelector:@selector(motionVectorScaleY)]) [fi setMotionVectorScaleY:[sc motionVectorScaleY]];
+    float dtSec = gLastEncT > 0 ? (float)(CFAbsoluteTimeGetCurrent() - gLastEncT) : 1.0f / 30.0f;
+    if (dtSec < 0.004f) dtSec = 0.004f;
+    if (dtSec > 0.25f) dtSec = 0.25f;
+    [fi setDeltaTime:dtSec];
+    [fi setAspectRatio:gFiH ? (float)gFiW / (float)gFiH : 1.0f];
+    [fi setShouldResetHistory:gPendingReset ? YES : NO];
+    gPendingReset = NO;
+    [fi setOutputTexture:gFiTex];
+    [fi encodeToCommandBuffer:gameCb];
+    gLastGameCb = gameCb;
+    gLastEncT = CFAbsoluteTimeGetCurrent();
+
+    if (gWantPrevCopy && gPrevA && gPrevB) {
+        // Copy this frame's color into the other ping-pong slot, ordered after the
+        // FI encode (same queue). Next frame uses it as prevColorTexture.
+        id<MTLTexture> dst = gPrevTurn ? gPrevA : gPrevB;
+        id<MTLCommandBuffer> pcb = [gQueue commandBuffer];
+        if (pcb) {
+            id<MTLBlitCommandEncoder> b = [pcb blitCommandEncoder];
+            [b copyFromTexture:color sourceSlice:0 sourceLevel:0
+                  sourceOrigin:MTLOriginMake(0, 0, 0)
+                    sourceSize:MTLSizeMake((NSUInteger)color.width, (NSUInteger)color.height, 1)
+                     toTexture:dst destinationSlice:0 destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [b endEncoding];
+            [pcb commit];
+        }
+        gPrevTurn = !gPrevTurn;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hooks
+// ---------------------------------------------------------------------------
+
+// Capture the game's CAMetalLayer: when the engine presents via the command
+// buffer there is no layer argument, but interpolation needs the layer for
+// nextDrawable/pixelFormat. AppKit_Stats already swizzles nextDrawable;
+// method_setImplementation chains, so both run.
+static id Civ7NextDrawable(id self, SEL _cmd) {
+    if (!gGameLayer) {
+        gGameLayer = self;
+        Civ7Log(@"game CAMetalLayer captured via nextDrawable: %@", self);
+    }
+    return ((id (*)(id, SEL))gNextDrawableOrig)(self, _cmd);
+}
+
+// Present boundary on the game's command buffer class (discovered from the
+// first game cb). Past runs logged zero "SHIM pacing" lines => the cmbuffer
+// afterMinimumDuration: variant is never called; a plain/atTime presentDrawable:
+// on the cb class is the remaining unhooked candidate. First firings are logged
+// so an OFF run proves which path the engine actually takes.
+static void Civ7CbPresentLog(id cb, id drawable, const char *which) {
+    unsigned n = atomic_fetch_add(&gCbPresentFired, 1) + 1;
+    if (n <= 3) Civ7Log(@"cmbuffer present #%u via %s: cb=%@ drawable=%@", n, which, cb, drawable);
+}
+static void Civ7CbPresent(id self, SEL _cmd, id drawable) {
+    ((void (*)(id, SEL, id))gCbPresentOrig)(self, _cmd, drawable);
+    Civ7CbPresentLog(self, drawable, "presentDrawable:");
+    if (gGameLayer) Civ7PresentCommon(gGameLayer, drawable);
+}
+static void Civ7CbPresentAt(id self, SEL _cmd, id drawable, uint64_t t) {
+    ((void (*)(id, SEL, id, uint64_t))gCbPresentAtOrig)(self, _cmd, drawable, t);
+    Civ7CbPresentLog(self, drawable, "presentDrawable:atTime:");
+    if (gGameLayer) Civ7PresentCommon(gGameLayer, drawable);
+}
+static void Civ7CbPresentMin(id self, SEL _cmd, id drawable, CFTimeInterval d) {
+    ((void (*)(id, SEL, id, CFTimeInterval))gCbPresentMinOrig)(self, _cmd, drawable, d);
+    Civ7CbPresentLog(self, drawable, "presentDrawable:afterMinimumDuration:");
+    if (gGameLayer) Civ7PresentCommon(gGameLayer, drawable);
+}
+static void Civ7HookCbClass(id cb) {
+    if (gCbHookDone || !cb) return;
+    gCbHookDone = YES;
+    Class c = object_getClass(cb);
+    if (!c) return;
+    Civ7Log(@"game command buffer concrete class: %@", NSStringFromClass(c));
+    SEL atSel = NSSelectorFromString(@"presentDrawable:atTime:");
+    SEL minSel = NSSelectorFromString(@"presentDrawable:afterMinimumDuration:");
+    Method m;
+    if ((m = class_getInstanceMethod(c, @selector(presentDrawable:))))
+        gCbPresentOrig = method_setImplementation(m, (IMP)Civ7CbPresent);
+    if ((m = class_getInstanceMethod(c, atSel)))
+        gCbPresentAtOrig = method_setImplementation(m, (IMP)Civ7CbPresentAt);
+    if ((m = class_getInstanceMethod(c, minSel)))
+        gCbPresentMinOrig = method_setImplementation(m, (IMP)Civ7CbPresentMin);
+    Civ7Log(@"cmbuffer present hooks: plain=%@ atTime=%@ minDur=%@",
+            gCbPresentOrig ? @"Y" : @"n", gCbPresentAtOrig ? @"Y" : @"n", gCbPresentMinOrig ? @"Y" : @"n");
+}
+
+// P1 + FI trigger: the game's temporal scaler encode.
+static void Civ7Encode(id self, SEL _cmd, id<MTLCommandBuffer> cb) {
+    ((void (*)(id, SEL, id<MTLCommandBuffer>))gEncOrig)(self, _cmd, cb);
+    unsigned long n = atomic_fetch_add(&gEncCalls, 1) + 1;
+    if (gScaler != self) {
+        gScaler = self;
+        Civ7Log(@"temporal scaler instance now tracked: %@ (P1 will log every 60 encodes)",
+                NSStringFromClass([self class]));
+        if (gFI) Civ7FIteardown();  // new scaler => new textures/dimensions
+    }
+    if (!gDevice && cb) {
+        gDevice = cb.device;
+        if (gDevice) {
+            gQueue = [gDevice newCommandQueue];
+            Civ7Log(@"game Metal device: %@; our command queue ready=%@",
+                    [gDevice name] ?: @"?", gQueue ? @"YES" : @"NO");
+        }
+    }
+    Civ7HookCbClass(cb);
+    if ((n % 60) == 1) Civ7P1Log(n);
+    if (gSwitchOn && gQueue) Civ7FIProduce(cb);
+}
+
+// Scene-cut reset mirror: when the game resets the scaler's history, reset ours.
+static void Civ7SetReset(id self, SEL _cmd, BOOL reset) {
+    ((void (*)(id, SEL, BOOL))gResetOrig)(self, _cmd, reset);
+    if (reset) gPendingReset = YES;
+}
+
+// P2 hooks on the frame-interpolator descriptor (expected: game never calls these).
+static BOOL Civ7SupportsDevice(id cls, SEL _cmd, id<MTLDevice> device) {
+    unsigned n = atomic_fetch_add(&gP2SupDev, 1) + 1;
+    if (n <= 3) Civ7Log(@"P2 +[MTLFXFrameInterpolatorDescriptor supportsDevice:] call #%u (device=%@)",
+                        n, [device name] ?: @"?");
+    BOOL r = ((BOOL (*)(id, SEL, id))gSupDevOrig)(cls, _cmd, device);
+    if (n <= 3) Civ7Log(@"P2 supportsDevice: #%u -> %d", n, (int)r);
+    return r;
+}
+static BOOL Civ7SupportsM4(id cls, SEL _cmd, id<MTLDevice> device) {
+    unsigned n = atomic_fetch_add(&gP2SupM4, 1) + 1;
+    if (n <= 3) Civ7Log(@"P2 +[MTLFXFrameInterpolatorDescriptor supportsMetal4FX:] call #%u", n);
+    BOOL r = ((BOOL (*)(id, SEL, id))gSupM4Orig)(cls, _cmd, device);
+    if (n <= 3) Civ7Log(@"P2 supportsMetal4FX: #%u -> %d", n, (int)r);
+    return r;
+}
+static id Civ7NewFI(id self, SEL _cmd, id<MTLDevice> device) {
+    if (!gSelfMaking) {
+        unsigned n = atomic_fetch_add(&gP2NewFI, 1) + 1;
+        Civ7Log(@"P2 -[MTLFXFrameInterpolatorDescriptor newFrameInterpolatorWithDevice:] "
+                "game call #%u (expected 0; our own creation is flagged)", n);
+    }
+    id fi = ((id (*)(id, SEL, id))gNewFIOrig)(self, _cmd, device);
+    if (!gSelfMaking) {
+        if (!fi) atomic_fetch_add(&gP2NewFIRetNil, 1);
+        Civ7Log(@"P2 newFrameInterpolatorWithDevice: -> %@", fi ? @"non-nil" : @"nil");
+    }
+    return fi;
+}
+
+// Interpolated-present core, run right after a real present.
+static void Civ7PresentCommonInner(id layer, id drawable) {
+    atomic_fetch_add(&gRealPresents, 1);
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    float interval = (gLastPresentT > 0) ? (float)(now - gLastPresentT) : 0.0f;
+    gLastPresentT = now;
+    if (!gSwitchOn || gFiDead || !gQueue) return;
+    if (!gFI) { Civ7FIEnsure(layer); return; }  // first present: build FI (layer format known)
+    if (!gFiTex) return;
+
+    id<MTLCommandBuffer> cb = gLastGameCb;
+    if (!cb) { atomic_fetch_add(&gSkipNoCb, 1); return; }
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        atomic_fetch_add(&gSkipPending, 1);
+        return;  // previous FI-carrying buffer still executing; skip this one, no waiting
+    }
+    gLastGameCb = nil;
+
+    // Fresh pooled drawable for the interpolated frame.
+    id nd = ((id (*)(id, SEL))objc_msgSend)(layer, NSSelectorFromString(@"nextDrawable"));
+    if (!nd) { atomic_fetch_add(&gSkipNoDr, 1); return; }
+    id<MTLTexture> nt = [nd respondsToSelector:@selector(texture)] ? [(id<Civ7Drawable>)nd texture] : nil;
+    if (!nt || (NSUInteger)nt.width != gFiW || (NSUInteger)nt.height != gFiH ||
+        nt.pixelFormat != gFiTFmt) {
+        unsigned n = atomic_fetch_add(&gSkipSize, 1) + 1;
+        if (n <= 2 || !gFirstFmtMismatchLogged) {
+            gFirstFmtMismatchLogged = YES;
+            Civ7Log(@"skip interpolated present: drawable tex [%@] vs FI output %lulx%lu fmt=%ld (layer=%@)",
+                    Civ7TexInfo(nt), (unsigned long)gFiW, (unsigned long)gFiH, (long)gFiTFmt,
+                    [(id)layer respondsToSelector:@selector(pixelFormat)]
+                        ? [NSString stringWithFormat:@"fmt=%ld", (long)[(id)layer pixelFormat]] : @"?");
+        }
+        return;
+    }
+
+    // Blit FI output -> drawable, bounded wait (blit-only work; cannot deadlock).
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    id<MTLCommandBuffer> bcb = [gQueue commandBuffer];
+    if (!bcb) { atomic_fetch_add(&gSkipNoCb, 1); return; }
+    id<MTLBlitCommandEncoder> b = [bcb blitCommandEncoder];
+    [b copyFromTexture:gFiTex sourceSlice:0 sourceLevel:0
+          sourceOrigin:MTLOriginMake(0, 0, 0)
+            sourceSize:MTLSizeMake((NSUInteger)gFiTex.width, (NSUInteger)gFiTex.height, 1)
+             toTexture:nt destinationSlice:0 destinationLevel:0
+      destinationOrigin:MTLOriginMake(0, 0, 0)];
+    [b endEncoding];
+    [bcb commit];
+    [bcb waitUntilCompleted];
+    atomic_fetch_add(&gBlitUs, (unsigned long long)((CFAbsoluteTimeGetCurrent() - t0) * 1e6));
+
+    // Present between real frames: half of the measured interval (capped at 33 ms).
+    SEL minSel = NSSelectorFromString(@"presentDrawable:afterMinimumDuration:");
+    if (gPresentMinOrig && interval > 0.0f) {
+        ((void (*)(id, SEL, id, CFTimeInterval))gPresentMinOrig)(layer, minSel, nd,
+            (CFTimeInterval)MIN((double)interval / 2.0, 0.033));
+    } else {
+        ((void (*)(id, SEL, id))gPresentOrig)(layer, NSSelectorFromString(@"presentDrawable:"), nd);
+    }
+    atomic_fetch_add(&gInterpPresents, 1);
+}
+
+// Guarded entry: both hook families (CAMetalLayer and the cb class) funnel
+// here; the guard stops a layer<->cb present chain from recursing, and the
+// try/catch keeps any interpolation failure from taking the game down.
+static void Civ7PresentCommon(id layer, id drawable) {
+    if (atomic_exchange(&gInPresent, 1u)) return;
+    @try { Civ7PresentCommonInner(layer, drawable); }
+    @catch (NSException *e) { Civ7Log(@"present hook error (interpolation disabled): %@", e.reason); gFiDead = YES; }
+    atomic_store(&gInPresent, 0u);
+}
+
+static void Civ7Present(id layer, SEL _cmd, id drawable) {
+    ((void (*)(id, SEL, id))gPresentOrig)(layer, _cmd, drawable);
+    Civ7PresentCommon(layer, drawable);
+}
+static void Civ7PresentMin(id layer, SEL _cmd, id drawable, CFTimeInterval d) {
+    ((void (*)(id, SEL, id, CFTimeInterval))gPresentMinOrig)(layer, _cmd, drawable, d);
+    Civ7PresentCommon(layer, drawable);
+}
+
+// ---------------------------------------------------------------------------
+// Stats tick (every 2 s): counters + switch hot-reload
+// ---------------------------------------------------------------------------
+static void Civ7StatsTick(void) {
+    // Hot-reload the switch file so a pushed file toggles FI without reinstall.
+    NSString *path = nil;
+    int r = Civ7ReadSwitch(&path);
+    BOOL now = (r == 1);
+    if (now != gSwitchOn) {
+        gSwitchOn = now;
+        if (now) {
+            gFiDead = NO;  // fresh attempt after an explicit re-enable
+            Civ7FIteardown();
+        }
+        Civ7Log(@"switch changed: %@ -> %@ (path=%@)", gSwitchOn ? @"OFF" : @"ON",
+                now ? @"ON" : @"OFF", path ?: @"(none)");
+    }
+
+    unsigned enc = atomic_load(&gEncCalls);
+    unsigned real = atomic_load(&gRealPresents);
+    unsigned interp = atomic_load(&gInterpPresents);
+    double blitMs = interp ? (double)atomic_load(&gBlitUs) / 1e3 / (double)interp : 0.0;
+    id s = gScaler;
+    NSString *dims = @"-";
+    if (s) {
+        id<Civ7Scaler> sc = s;
+        @try {
+            dims = [NSString stringWithFormat:@"%lulx%lu->%lulx%lu",
+                    (unsigned long)sc.inputWidth, (unsigned long)sc.inputHeight,
+                    (unsigned long)sc.outputWidth, (unsigned long)sc.outputHeight];
+        } @catch (__unused NSException *e) {}
+    }
+    Civ7Log(@"stats real=%u cbp=%u interp=%u enc=%u skip(pend/nodr/size/nocb)=%u/%u/%u/%u "
+            "p2(supDev/supM4/newFI/nilRet)=%u/%u/%u/%u blitAvgMs=%.2f state=%@ scaler=%@ dims=%@ layer=%@",
+            real, atomic_load(&gCbPresentFired), interp, enc,
+            atomic_load(&gSkipPending), atomic_load(&gSkipNoDr), atomic_load(&gSkipSize), atomic_load(&gSkipNoCb),
+            atomic_load(&gP2SupDev), atomic_load(&gP2SupM4), atomic_load(&gP2NewFI), atomic_load(&gP2NewFIRetNil),
+            blitMs, Civ7StateString(), s ? NSStringFromClass([s class]) : @"none", dims,
+            gGameLayer ? NSStringFromClass([gGameLayer class]) : @"none");
+}
+
+// ---------------------------------------------------------------------------
+// Constructor
+// ---------------------------------------------------------------------------
+__attribute__((constructor)) static void Civ7FiInit(void) {
+    Civ7Log(@"shim loaded (MetalFX overrides; P1 probes + P2 counts + FI in one build)");
+
+    NSString *path = nil;
+    int r = Civ7ReadSwitch(&path);
+    gSwitchOn = (r == 1);
+    Civ7Log(@"switch=%@ (%s path=%@)", gSwitchOn ? @"ON" : @"OFF",
+            r < 0 ? "no switch file; P1/P2 still log" : "file content decides", path ?: @"(none)");
+
+    // P2: frame-interpolator descriptor probes.
+    Class fd = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
+    if (fd) {
+        Method m;
+        if ((m = class_getClassMethod(fd, @selector(supportsDevice:))))
+            gSupDevOrig = method_setImplementation(m, (IMP)Civ7SupportsDevice);
+        SEL m4sel = NSSelectorFromString(@"supportsMetal4FX:");
+        if ((m = class_getClassMethod(fd, m4sel)))
+            gSupM4Orig = method_setImplementation(m, (IMP)Civ7SupportsM4);
+        SEL nfsel = NSSelectorFromString(@"newFrameInterpolatorWithDevice:");
+        if ((m = class_getInstanceMethod(fd, nfsel)))
+            gNewFIOrig = method_setImplementation(m, (IMP)Civ7NewFI);
+        Civ7Log(@"P2 hooks installed on MTLFXFrameInterpolatorDescriptor "
+                "(supportsDevice=%@ supportsMetal4FX=%@ newFrameInterpolator=%@)",
+                gSupDevOrig ? @"Y" : @"n", gSupM4Orig ? @"Y" : @"n", gNewFIOrig ? @"Y" : @"n");
+    } else {
+        Civ7Log(@"MTLFXFrameInterpolatorDescriptor class not found; P2 disabled");
+    }
+
+    // P1 + FI: the game's temporal scaler.
+    Class ts = NSClassFromString(@"MTLFXTemporalScaler");
+    if (ts) {
+        Method me = class_getInstanceMethod(ts, @selector(encodeToCommandBuffer:));
+        if (me) gEncOrig = method_setImplementation(me, (IMP)Civ7Encode);
+        Method mr = class_getInstanceMethod(ts, NSSelectorFromString(@"setReset:"));
+        if (mr) gResetOrig = method_setImplementation(mr, (IMP)Civ7SetReset);
+        Civ7Log(@"P1/FI hooks installed on MTLFXTemporalScaler (encode=%@ setReset=%@)",
+                gEncOrig ? @"Y" : @"n", gResetOrig ? @"Y" : @"n");
+    } else {
+        Civ7Log(@"MTLFXTemporalScaler class not found; P1 disabled (needs UpscalingAA=Temporal)");
+    }
+
+    // Present boundary: interpolated frames go out here.
+    Class lay = NSClassFromString(@"CAMetalLayer");
+    if (lay) {
+        Method mn = class_getInstanceMethod(lay, @selector(nextDrawable));
+        if (mn) gNextDrawableOrig = method_setImplementation(mn, (IMP)Civ7NextDrawable);
+        Method mp = class_getInstanceMethod(lay, NSSelectorFromString(@"presentDrawable:"));
+        if (mp) gPresentOrig = method_setImplementation(mp, (IMP)Civ7Present);
+        Method mq = class_getInstanceMethod(lay, NSSelectorFromString(@"presentDrawable:afterMinimumDuration:"));
+        if (mq) gPresentMinOrig = method_setImplementation(mq, (IMP)Civ7PresentMin);
+        Civ7Log(@"present hooks installed on CAMetalLayer (nextDrawable=%@ presentDrawable=%@ presentDrawableMinDur=%@)",
+                gNextDrawableOrig ? @"Y" : @"n", gPresentOrig ? @"Y" : @"n", gPresentMinOrig ? @"Y" : @"n");
+    } else {
+        Civ7Log(@"CAMetalLayer class not found; FI present boundary disabled");
+    }
+
+    // Stats + switch hot-reload timer.
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                              2 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(t, ^{ Civ7StatsTick(); });
+    dispatch_resume(t);
+}
