@@ -176,8 +176,8 @@ idevicesyslog -u <UDID> | grep PROBE
   日志，用 `os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_INFO, "… %{public}@")` 或 NSLog，并加静态首/尾
   标记验证通道。
 - **MetalFX 帧插值（`shim/overrides/MetalFX.m` 的原型）**：开关文件放在应用的 `Documents/` 或
-  `Library/Application Support/` 目录下（文件名见该 shim 源码；`1`/`on`/`true`/`yes` = 开，缺省关）；
-  另一个开关文件切换 async（默认）/sync。实测 Render Scale 0.5 下 FI 开 25–27fps < FI 关 42–45fps
+  `Library/Application Support/` 的任意子目录下（`mfxfi.txt`；`1`/`on`/`true`/`yes` = 开，缺省关）；
+  `mfxblit.txt` 切换 async（默认）/sync。实测 Render Scale 0.5 下 FI 开 25–27fps < FI 关 42–45fps
   （GPU 已饱和，负收益），
   缺省保持 OFF；插值计数在涨但 CAFPS 不加（插值帧未上屏，根因未定位）。注意：`MTLFXTemporalScaler` 是
   `@protocol`，`NSClassFromString` 返回 nil 属正常，要查描述符类。

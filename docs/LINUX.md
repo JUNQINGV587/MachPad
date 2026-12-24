@@ -189,8 +189,8 @@ Expected log: `PROBE device OK queue OK layer OK`, `PROBE runtime shader OK`, `P
   `os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_INFO, "… %{public}@")` or NSLog, and add static start/end
   markers to verify the channel end-to-end.
 - **MetalFX frame interpolation (prototype in `shim/overrides/MetalFX.m`).** Switch files live in the
-  app's `Documents/` or `Library/Application Support/` dir (names are in the shim's source; `1`/`on`/
-  `true`/`yes` = ON, default OFF); a second switch file selects async (default) / sync blit. Measured at
+  app's `Documents/` or any subdirectory of `Library/Application Support/` (`mfxfi.txt`; `1`/`on`/
+  `true`/`yes` = ON, default OFF); `mfxblit.txt` selects async (default) / sync blit. Measured at
   Render Scale 0.5: FI on gives
   25–27 fps vs 42–45 fps with FI off — the GPU is already saturated, so it is a net loss and FI stays OFF
   by default. The interpolation counter climbs but CAFPS does not (interpolated frames never reach the
