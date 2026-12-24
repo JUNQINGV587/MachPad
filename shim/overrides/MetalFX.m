@@ -143,6 +143,7 @@ static BOOL            gPendingReset = NO;
 static id<MTLCommandBuffer> gLastGameCb;    // game command buffer that carried the last FI encode
 static CFAbsoluteTime  gLastPresentT;
 static CFAbsoluteTime  gLastEncT;
+static float           gPresentInterval; // most recent real-present interval (s)
 static BOOL            gSelfMaking = NO;   // we are inside our own newFrameInterpolator call
 static BOOL            gFirstFmtMismatchLogged = NO;
 
@@ -154,6 +155,7 @@ static atomic_ullong gBlitUs;
 static atomic_uint gCbPresentFired;   // presents observed on the game command buffer's class
 static atomic_uint gInPresent;        // re-entrancy guard (layer <-> cb hook chain)
 static atomic_uint gInterpPending;    // an interpolated blit+present is in flight (cb completion handler)
+static atomic_uint gCbCommitSeen;     // FI-armed game cbs found already committed at encode time
 
 // Saved original IMPs
 static IMP gEncOrig, gResetOrig, gPresentOrig, gPresentMinOrig,
@@ -380,6 +382,33 @@ static void Civ7FIProduce(id<MTLCommandBuffer> gameCb) {
     [fi encodeToCommandBuffer:gameCb];
     gLastGameCb = gameCb;
     gLastEncT = CFAbsoluteTimeGetCurrent();
+
+    // Schedule the interpolated blit+present from THIS game cb's completion
+    // handler. The handler must be attached before the game commits the buffer:
+    // Metal asserts "Completed handler provided after commit call" as soon as a
+    // handler is added to an enqueued or completed buffer (that assertion is what
+    // took the game down when the attach used to happen at present time, by which
+    // point this very buffer had already been committed). Here the buffer is still
+    // encoding, so attaching is legal. Only attach when nothing is in flight:
+    // Civ7InterpBlit clears gInterpPending in its @finally, so dropping the extras
+    // costs nothing and keeps exactly one interpolated frame in flight.
+    if (!atomic_load(&gInterpPending)) {
+        @try {
+            if (gameCb.status == MTLCommandBufferStatusNotEnqueued) {
+                atomic_store(&gInterpPending, 1u);
+                [gameCb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+                    Civ7InterpBlit(gGameLayer, gPresentInterval, c);
+                }];
+            } else {
+                unsigned n = atomic_fetch_add(&gCbCommitSeen, 1) + 1;
+                if (n <= 3) Civ7Log(@"skip FI attach: game cb status=%ld at encode (not enqueued)",
+                                    (long)gameCb.status);
+            }
+        } @catch (NSException *e) {
+            Civ7Log(@"FI attach error (interpolation disabled): %@", e.reason);
+            gFiDead = YES;
+        }
+    }
 
     if (gWantPrevCopy && gPrevA && gPrevB) {
         // Copy this frame's color into the other ping-pong slot, ordered after the
@@ -608,20 +637,15 @@ static void Civ7PresentCommonInner(id layer, id drawable) {
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
     float interval = (gLastPresentT > 0) ? (float)(now - gLastPresentT) : 0.0f;
     gLastPresentT = now;
+    gPresentInterval = interval;  // Civ7InterpBlit reads this at cb-completion time
     if (!gSwitchOn || gFiDead || !gQueue) return;
     if (!gFI) { Civ7FIEnsure(layer); return; }  // first present: build FI (layer format known)
     if (!gFiTex) return;
 
-    // The FI encoding rides on the game's cb; schedule the interpolated
-    // blit+present from its completion handler (see Civ7InterpBlit).
-    id<MTLCommandBuffer> cb = gLastGameCb;
-    if (!cb) { atomic_fetch_add(&gSkipNoCb, 1); return; }
-    if (atomic_load(&gInterpPending)) { atomic_fetch_add(&gSkipPending, 1); return; }
+    // The completion handler is attached at encode time now (see Civ7FIProduce),
+    // because Metal asserts if one is added after commit. Here we only drain the
+    // reference so a stale cb can never be re-armed from the present path.
     gLastGameCb = nil;
-    atomic_store(&gInterpPending, 1u);
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
-        Civ7InterpBlit(layer, interval, c);
-    }];
 }
 
 // Guarded entry: both hook families (CAMetalLayer and the cb class) funnel
@@ -676,10 +700,11 @@ static void Civ7StatsTick(void) {
         } @catch (__unused NSException *e) {}
     }
     Civ7Log(@"stats real=%u cbp=%u interp=%u enc=%u skip(pend/nodr/size/nocb)=%u/%u/%u/%u "
-            "p2(supDev/supM4/newFI/nilRet)=%u/%u/%u/%u blitAvgMs=%.2f state=%@ scaler=%@ dims=%@ layer=%@",
+            "p2(supDev/supM4/newFI/nilRet)=%u/%u/%u/%u cbCommitSkip=%u blitAvgMs=%.2f state=%@ scaler=%@ dims=%@ layer=%@",
             real, atomic_load(&gCbPresentFired), interp, enc,
             atomic_load(&gSkipPending), atomic_load(&gSkipNoDr), atomic_load(&gSkipSize), atomic_load(&gSkipNoCb),
             atomic_load(&gP2SupDev), atomic_load(&gP2SupM4), atomic_load(&gP2NewFI), atomic_load(&gP2NewFIRetNil),
+            atomic_load(&gCbCommitSeen),
             blitMs, Civ7StateString(), s ? NSStringFromClass([s class]) : @"none", dims,
             gGameLayer ? NSStringFromClass([gGameLayer class]) : @"none");
 }
