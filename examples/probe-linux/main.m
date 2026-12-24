@@ -5,6 +5,8 @@
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <MetalFX/MetalFX.h>
+#import <os/log.h>
 
 static NSString *const kProbeShader =
     @"#include <metal_stdlib>\n"
@@ -39,6 +41,26 @@ static NSString *const kProbeShader =
     self.wantsLayer = YES;
     self.layer = layer;
     NSLog(@"PROBE device %@ queue %@ layer %@", _device ? @"OK" : @"FAILED", _queue ? @"OK" : @"FAILED", layer ? @"OK" : @"FAILED");
+
+    // MFXPROBE (card civ7-mfx-probe): report MetalFX frame-interpolation capability
+    // of this GPU. These APIs need macOS/iOS 26+; the probe device runs iPadOS 27.
+    // No @available guard: this cross toolchain's trimmed libSystem.tbd does not
+    // export __isPlatformVersionAtLeast, so the guard's runtime check fails to
+    // link; per the card we ignore the availability warnings instead.
+    {
+        int fiSupDev = [MTLFXFrameInterpolatorDescriptor supportsDevice:_device];
+        int fiSupM4 = [MTLFXFrameInterpolatorDescriptor supportsMetal4FX:_device];
+        int tsSupDev = [MTLFXTemporalScalerDescriptor supportsDevice:_device];
+        int tsSupM4 = [MTLFXTemporalScalerDescriptor supportsMetal4FX:_device];
+        int spSupDev = [MTLFXSpatialScalerDescriptor supportsDevice:_device];
+        int spSupM4 = [MTLFXSpatialScalerDescriptor supportsMetal4FX:_device];
+        int m4Fam = [_device supportsFamily:MTLGPUFamilyMetal4];
+        // os_log instead of NSLog: iOS privacy redacts dynamic NSLog strings to
+        // <private>, hiding the device name the card's acceptance requires.
+        // %{public}@ keeps the exact MFXPROBE line format with a visible name.
+        os_log(OS_LOG_DEFAULT, "MFXPROBE device=%{public}@ frameInterpSupportsDevice=%d frameInterpSupportsMetal4FX=%d temporalSupportsDevice=%d temporalSupportsMetal4FX=%d spatialSupportsDevice=%d spatialSupportsMetal4FX=%d metal4Family=%d",
+               _device.name ?: @"(none)", fiSupDev, fiSupM4, tsSupDev, tsSupM4, spSupDev, spSupM4, m4Fam);
+    }
 
     NSError *err = nil;
     MTLCompileOptions *opts = [MTLCompileOptions new];

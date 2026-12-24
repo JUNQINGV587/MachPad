@@ -74,7 +74,7 @@ PLIST
 
 echo "== build MacProbe (macOS arm64) =="
 "$CLANG" -target "arm64-apple-macosx$MACOS_MIN" -isysroot "$MACOS_SDK" -fobjc-arc \
-  -framework Cocoa -framework Metal -framework QuartzCore \
+  -framework Cocoa -framework Metal -framework MetalFX -framework QuartzCore \
   "$HERE/main.m" -o "$OUT/MacProbe" \
   -fuse-ld="$LD64_LLD" -Wl,-arch,arm64 -Wl,-platform_version,macos,$MACOS_MIN,$IOS_SDK_VERSION
 
