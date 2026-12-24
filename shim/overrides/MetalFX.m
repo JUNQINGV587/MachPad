@@ -156,6 +156,10 @@ static atomic_uint gCbPresentFired;   // presents observed on the game command b
 static atomic_uint gInPresent;        // re-entrancy guard (layer <-> cb hook chain)
 static atomic_uint gInterpPending;    // an interpolated blit+present is in flight (cb completion handler)
 static atomic_uint gCbCommitSeen;     // FI-armed game cbs found already committed at encode time
+static dispatch_source_t gStatsTimer; // static retention: ARC releases a local source when the
+                                      // constructor returns and GCD keeps no reference of its own,
+                                      // so a local timer never fires (observed: zero stats lines
+                                      // in every syslog capture, on2/on3/on4)
 
 // Saved original IMPs
 static IMP gEncOrig, gResetOrig, gPresentOrig, gPresentMinOrig,
@@ -775,12 +779,14 @@ __attribute__((constructor)) static void Civ7FiInit(void) {
         Civ7Log(@"CAMetalLayer class not found; FI present boundary disabled");
     }
 
-    // Stats + switch hot-reload timer.
-    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
-                                                 dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+    // Stats + switch hot-reload timer. Held in a static (see gStatsTimer decl):
+    // a local dispatch_source_t would be released by ARC when this constructor
+    // returns, killing the timer before its first fire.
+    gStatsTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                         dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_timer(gStatsTimer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
                               2 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
-    dispatch_source_set_event_handler(t, ^{ Civ7StatsTick(); });
-    dispatch_resume(t);
+    dispatch_source_set_event_handler(gStatsTimer, ^{ Civ7StatsTick(); });
+    dispatch_resume(gStatsTimer);
     NSLog(@"CIV7FI- constructor done (P1+P2+FI hooks installed, stats timer armed)");
 }
