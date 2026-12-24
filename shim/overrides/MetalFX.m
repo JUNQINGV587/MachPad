@@ -148,6 +148,7 @@ static atomic_uint gSkipPending, gSkipNoDr, gSkipSize, gSkipNoCb;
 static atomic_ullong gBlitUs;
 static atomic_uint gCbPresentFired;   // presents observed on the game command buffer's class
 static atomic_uint gInPresent;        // re-entrancy guard (layer <-> cb hook chain)
+static atomic_uint gInterpPending;    // an interpolated blit+present is in flight (cb completion handler)
 
 // Saved original IMPs
 static IMP gEncOrig, gResetOrig, gPresentOrig, gPresentMinOrig,
@@ -512,6 +513,64 @@ static id Civ7NewFI(id self, SEL _cmd, id<MTLDevice> device) {
     return fi;
 }
 
+// Interpolated-frame blit+present. Runs on the game cb's completion-handler
+// thread: gFiTex is only valid once the cb carrying the FI encoding has
+// finished on the GPU. Racing it would tear; requiring "Completed at present
+// time" would almost never fire (a committed cb is still executing when the
+// game presents). One interpolated frame in flight at a time (gInterpPending).
+static void Civ7InterpBlit(id layer, float interval, id<MTLCommandBuffer> cb) {
+    @try {
+        if (!gSwitchOn || gFiDead || !gFI || !gFiTex || !gQueue || !layer) return;
+        if (cb && cb.status != MTLCommandBufferStatusCompleted) return;
+        // Fresh pooled drawable for the interpolated frame.
+        id nd = ((id (*)(id, SEL))objc_msgSend)(layer, NSSelectorFromString(@"nextDrawable"));
+        if (!nd) { atomic_fetch_add(&gSkipNoDr, 1); return; }
+        id<MTLTexture> nt = [nd respondsToSelector:@selector(texture)] ? [(id<Civ7Drawable>)nd texture] : nil;
+        if (!nt || (NSUInteger)nt.width != gFiW || (NSUInteger)nt.height != gFiH ||
+            nt.pixelFormat != gFiTFmt) {
+            unsigned n = atomic_fetch_add(&gSkipSize, 1) + 1;
+            if (n <= 2 || !gFirstFmtMismatchLogged) {
+                gFirstFmtMismatchLogged = YES;
+                Civ7Log(@"skip interpolated present: drawable tex [%@] vs FI output %lulx%lu fmt=%ld (layer=%@)",
+                        Civ7TexInfo(nt), (unsigned long)gFiW, (unsigned long)gFiH, (long)gFiTFmt,
+                        [(id)layer respondsToSelector:@selector(pixelFormat)]
+                            ? [NSString stringWithFormat:@"fmt=%ld", (long)[(id)layer pixelFormat]] : @"?");
+            }
+            return;
+        }
+        // Blit FI output -> drawable, bounded wait (blit-only work; cannot deadlock).
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        id<MTLCommandBuffer> bcb = [gQueue commandBuffer];
+        if (!bcb) { atomic_fetch_add(&gSkipNoCb, 1); return; }
+        id<MTLBlitCommandEncoder> b = [bcb blitCommandEncoder];
+        [b copyFromTexture:gFiTex sourceSlice:0 sourceLevel:0
+              sourceOrigin:MTLOriginMake(0, 0, 0)
+                sourceSize:MTLSizeMake((NSUInteger)gFiTex.width, (NSUInteger)gFiTex.height, 1)
+                 toTexture:nt destinationSlice:0 destinationLevel:0
+          destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b endEncoding];
+        [bcb commit];
+        [bcb waitUntilCompleted];
+        atomic_fetch_add(&gBlitUs, (unsigned long long)((CFAbsoluteTimeGetCurrent() - t0) * 1e6));
+        // Present between real frames: half of the measured real-present interval (capped at 33 ms).
+        SEL minSel = NSSelectorFromString(@"presentDrawable:afterMinimumDuration:");
+        if (gPresentMinOrig && interval > 0.0f) {
+            ((void (*)(id, SEL, id, CFTimeInterval))gPresentMinOrig)(layer, minSel, nd,
+                (CFTimeInterval)MIN((double)interval / 2.0, 0.033));
+        } else if (gPresentOrig) {
+            ((void (*)(id, SEL, id))gPresentOrig)(layer, NSSelectorFromString(@"presentDrawable:"), nd);
+        } else {
+            ((void (*)(id, SEL, id))objc_msgSend)(layer, NSSelectorFromString(@"presentDrawable:"), nd);
+        }
+        atomic_fetch_add(&gInterpPresents, 1);
+    } @catch (NSException *e) {
+        Civ7Log(@"interp blit error (interpolation disabled): %@", e.reason);
+        gFiDead = YES;
+    } @finally {
+        atomic_store(&gInterpPending, 0u);
+    }
+}
+
 // Interpolated-present core, run right after a real present.
 static void Civ7PresentCommonInner(id layer, id drawable) {
     atomic_fetch_add(&gRealPresents, 1);
@@ -522,55 +581,16 @@ static void Civ7PresentCommonInner(id layer, id drawable) {
     if (!gFI) { Civ7FIEnsure(layer); return; }  // first present: build FI (layer format known)
     if (!gFiTex) return;
 
+    // The FI encoding rides on the game's cb; schedule the interpolated
+    // blit+present from its completion handler (see Civ7InterpBlit).
     id<MTLCommandBuffer> cb = gLastGameCb;
     if (!cb) { atomic_fetch_add(&gSkipNoCb, 1); return; }
-    if (cb.status != MTLCommandBufferStatusCompleted) {
-        atomic_fetch_add(&gSkipPending, 1);
-        return;  // previous FI-carrying buffer still executing; skip this one, no waiting
-    }
+    if (atomic_load(&gInterpPending)) { atomic_fetch_add(&gSkipPending, 1); return; }
     gLastGameCb = nil;
-
-    // Fresh pooled drawable for the interpolated frame.
-    id nd = ((id (*)(id, SEL))objc_msgSend)(layer, NSSelectorFromString(@"nextDrawable"));
-    if (!nd) { atomic_fetch_add(&gSkipNoDr, 1); return; }
-    id<MTLTexture> nt = [nd respondsToSelector:@selector(texture)] ? [(id<Civ7Drawable>)nd texture] : nil;
-    if (!nt || (NSUInteger)nt.width != gFiW || (NSUInteger)nt.height != gFiH ||
-        nt.pixelFormat != gFiTFmt) {
-        unsigned n = atomic_fetch_add(&gSkipSize, 1) + 1;
-        if (n <= 2 || !gFirstFmtMismatchLogged) {
-            gFirstFmtMismatchLogged = YES;
-            Civ7Log(@"skip interpolated present: drawable tex [%@] vs FI output %lulx%lu fmt=%ld (layer=%@)",
-                    Civ7TexInfo(nt), (unsigned long)gFiW, (unsigned long)gFiH, (long)gFiTFmt,
-                    [(id)layer respondsToSelector:@selector(pixelFormat)]
-                        ? [NSString stringWithFormat:@"fmt=%ld", (long)[(id)layer pixelFormat]] : @"?");
-        }
-        return;
-    }
-
-    // Blit FI output -> drawable, bounded wait (blit-only work; cannot deadlock).
-    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-    id<MTLCommandBuffer> bcb = [gQueue commandBuffer];
-    if (!bcb) { atomic_fetch_add(&gSkipNoCb, 1); return; }
-    id<MTLBlitCommandEncoder> b = [bcb blitCommandEncoder];
-    [b copyFromTexture:gFiTex sourceSlice:0 sourceLevel:0
-          sourceOrigin:MTLOriginMake(0, 0, 0)
-            sourceSize:MTLSizeMake((NSUInteger)gFiTex.width, (NSUInteger)gFiTex.height, 1)
-             toTexture:nt destinationSlice:0 destinationLevel:0
-      destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [b endEncoding];
-    [bcb commit];
-    [bcb waitUntilCompleted];
-    atomic_fetch_add(&gBlitUs, (unsigned long long)((CFAbsoluteTimeGetCurrent() - t0) * 1e6));
-
-    // Present between real frames: half of the measured interval (capped at 33 ms).
-    SEL minSel = NSSelectorFromString(@"presentDrawable:afterMinimumDuration:");
-    if (gPresentMinOrig && interval > 0.0f) {
-        ((void (*)(id, SEL, id, CFTimeInterval))gPresentMinOrig)(layer, minSel, nd,
-            (CFTimeInterval)MIN((double)interval / 2.0, 0.033));
-    } else {
-        ((void (*)(id, SEL, id))gPresentOrig)(layer, NSSelectorFromString(@"presentDrawable:"), nd);
-    }
-    atomic_fetch_add(&gInterpPresents, 1);
+    atomic_store(&gInterpPending, 1u);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
+        Civ7InterpBlit(layer, interval, c);
+    }];
 }
 
 // Guarded entry: both hook families (CAMetalLayer and the cb class) funnel
