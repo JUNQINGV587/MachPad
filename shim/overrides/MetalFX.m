@@ -164,6 +164,7 @@ static IMP gCbPresentOrig, gCbPresentAtOrig, gCbPresentMinOrig, gNextDrawableOri
 static BOOL gCbHookDone;              // cmbuffer class hooks already installed
 static id gGameLayer;                 // the game's CAMetalLayer (captured via nextDrawable)
 static void Civ7PresentCommon(id layer, id drawable);  // fwd: cb hooks below call it
+static void Civ7InterpBlit(id layer, float interval, id<MTLCommandBuffer> cb);  // fwd: called from FIProduce
 
 // ---------------------------------------------------------------------------
 // Switch file
