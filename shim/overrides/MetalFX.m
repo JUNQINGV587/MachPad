@@ -106,7 +106,11 @@ static void Civ7Log(NSString *fmt, ...) {
     va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
-    os_log(OS_LOG_DEFAULT, "CIV7FI- %{public}@", s);
+    // OS_LOG_TYPE_INFO (not DEFAULT): the iOS syslog stream does not forward
+    // OS_LOG_TYPE_DEFAULT messages (0 <DEFAULT> lines in a 60s / 2.2M-line
+    // capture), so default-level civ7 logs never reach `syslog live`. INFO is
+    // proven to stream; %{public} keeps dynamic values un-redacted.
+    os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_INFO, "CIV7FI- %{public}@", s);
 }
 
 static NSString *Civ7TexInfo(id t) {
@@ -658,6 +662,10 @@ static void Civ7StatsTick(void) {
 // ---------------------------------------------------------------------------
 __attribute__((constructor)) static void Civ7FiInit(void) {
     Civ7Log(@"shim loaded (MetalFX overrides; P1 probes + P2 counts + FI in one build)");
+    // Fallback channel: fully-static NSLog (no dynamic args -> no iOS redaction)
+    // lands in the dvt launch stderr stream even if os_log streaming misses this
+    // dylib. Start/end markers prove the constructor ran and completed.
+    NSLog(@"CIV7FI- constructor start");
 
     NSString *path = nil;
     int r = Civ7ReadSwitch(&path);
@@ -719,4 +727,5 @@ __attribute__((constructor)) static void Civ7FiInit(void) {
                               2 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(t, ^{ Civ7StatsTick(); });
     dispatch_resume(t);
+    NSLog(@"CIV7FI- constructor done (P1+P2+FI hooks installed, stats timer armed)");
 }
