@@ -385,24 +385,24 @@ static void Civ7FIProduce(id<MTLCommandBuffer> gameCb) {
     gLastEncT = CFAbsoluteTimeGetCurrent();
 
     // Schedule the interpolated blit+present from THIS game cb's completion
-    // handler. The handler must be attached before the game commits the buffer:
-    // Metal asserts "Completed handler provided after commit call" as soon as a
-    // handler is added to an enqueued or completed buffer (that assertion is what
-    // took the game down when the attach used to happen at present time, by which
-    // point this very buffer had already been committed). Here the buffer is still
-    // encoding, so attaching is legal. Only attach when nothing is in flight:
-    // Civ7InterpBlit clears gInterpPending in its @finally, so dropping the extras
-    // costs nothing and keeps exactly one interpolated frame in flight.
+    // handler. The handler must be attached before the game COMMITS the buffer:
+    // Metal asserts "Completed handler provided after commit call" only once the
+    // buffer has been committed (that assertion is what took the game down when
+    // the attach used to happen at present time, by which point this very buffer
+    // had already been committed). Enqueued is still legal to attach to, so the
+    // guard admits anything below Committed. Only attach when nothing is in
+    // flight: Civ7InterpBlit clears gInterpPending in its @finally, so dropping
+    // the extras costs nothing and keeps exactly one interpolated frame in flight.
     if (!atomic_load(&gInterpPending)) {
         @try {
-            if (gameCb.status == MTLCommandBufferStatusNotEnqueued) {
+            if (gameCb.status < MTLCommandBufferStatusCommitted) {
                 atomic_store(&gInterpPending, 1u);
                 [gameCb addCompletedHandler:^(id<MTLCommandBuffer> c) {
                     Civ7InterpBlit(gGameLayer, gPresentInterval, c);
                 }];
             } else {
                 unsigned n = atomic_fetch_add(&gCbCommitSeen, 1) + 1;
-                if (n <= 3) Civ7Log(@"skip FI attach: game cb status=%ld at encode (not enqueued)",
+                if (n <= 3) Civ7Log(@"skip FI attach: game cb status=%ld at encode (>= committed)",
                                     (long)gameCb.status);
             }
         } @catch (NSException *e) {
