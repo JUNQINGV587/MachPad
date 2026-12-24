@@ -156,6 +156,10 @@ static atomic_uint gCbPresentFired;   // presents observed on the game command b
 static atomic_uint gInPresent;        // re-entrancy guard (layer <-> cb hook chain)
 static atomic_uint gInterpPending;    // an interpolated blit+present is in flight (cb completion handler)
 static atomic_uint gCbCommitSeen;     // FI-armed game cbs found already committed at encode time
+static atomic_uint gBlitN;            // blits that ran to completion (windowed blitAvg denominator)
+static atomic_ullong gNdUs;           // cumulative nextDrawable wait µs (drawable-pool probe)
+static atomic_uint gNdN;              // nextDrawable calls sampled
+static atomic_int gBlitMode;          // 0=legacy sync wait ("wait"), 1=async present (default; the fix)
 static dispatch_source_t gStatsTimer; // static retention: ARC releases a local source when the
                                       // constructor returns and GCD keeps no reference of its own,
                                       // so a local timer never fires (observed: zero stats lines
@@ -193,6 +197,27 @@ static int Civ7ReadSwitch(NSString **path) {
                 [t isEqualToString:@"true"] || [t isEqualToString:@"yes"]) ? 1 : 0;
     }
     return -1;
+}
+
+// Blit-mode switch file civ7blit.txt (same directories as civ7fi.txt, hot-reloaded
+// with the stats tick): "wait"/"0"/"sync"/"legacy" -> 0 = legacy blocking path
+// (kept for A/B in one session), anything else (incl. no file) -> 1 = async
+// present from the blit's own completion handler (the fix). Returns 0/1.
+static int Civ7ReadBlitMode(void) {
+    NSString *home = NSHomeDirectory();
+    NSArray<NSString *> *cands = @[
+        [home stringByAppendingPathComponent:@"Documents/civ7blit.txt"],
+        [home stringByAppendingPathComponent:@"Library/Application Support/Civilization VII/civ7blit.txt"],
+    ];
+    for (NSString *p in cands) {
+        NSString *s = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+        if (!s) continue;
+        NSString *t = [[s stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+        return ([t isEqualToString:@"wait"] || [t isEqualToString:@"0"] ||
+                [t isEqualToString:@"sync"] || [t isEqualToString:@"legacy"]) ? 0 : 1;
+    }
+    return 1;  // no file: async (the fix) by default
 }
 
 static NSString *Civ7StateString(void) {
@@ -413,6 +438,9 @@ static void Civ7FIProduce(id<MTLCommandBuffer> gameCb) {
             Civ7Log(@"FI attach error (interpolation disabled): %@", e.reason);
             gFiDead = YES;
         }
+    } else {
+        unsigned n = atomic_fetch_add(&gSkipPending, 1) + 1;
+        if (n <= 3) Civ7Log(@"skip FI attach: interp blit in flight (pending)");
     }
 
     if (gWantPrevCopy && gPrevA && gPrevB) {
@@ -578,17 +606,48 @@ static id Civ7NewTemporalScaler(id self, SEL _cmd, id<MTLDevice> device) {
     return scaler;
 }
 
+// Present one interpolated drawable between real frames: half of the measured
+// real-present interval (capped at 33 ms). Shared by both blit modes below.
+static void Civ7PresentInterp(id layer, id nd, float interval) {
+    SEL minSel = NSSelectorFromString(@"presentDrawable:afterMinimumDuration:");
+    if (gPresentMinOrig && interval > 0.0f) {
+        ((void (*)(id, SEL, id, CFTimeInterval))gPresentMinOrig)(layer, minSel, nd,
+            (CFTimeInterval)MIN((double)interval / 2.0, 0.033));
+    } else if (gPresentOrig) {
+        ((void (*)(id, SEL, id))gPresentOrig)(layer, NSSelectorFromString(@"presentDrawable:"), nd);
+    } else {
+        ((void (*)(id, SEL, id))objc_msgSend)(layer, NSSelectorFromString(@"presentDrawable:"), nd);
+    }
+    atomic_fetch_add(&gInterpPresents, 1);
+}
+
 // Interpolated-frame blit+present. Runs on the game cb's completion-handler
 // thread: gFiTex is only valid once the cb carrying the FI encoding has
 // finished on the GPU. Racing it would tear; requiring "Completed at present
 // time" would almost never fire (a committed cb is still executing when the
 // game presents). One interpolated frame in flight at a time (gInterpPending).
+//
+// Two modes, selected by civ7blit.txt (hot-reloaded; default async):
+//   wait  = legacy: commit + waitUntilCompleted ON the completion-handler
+//           thread, then present. That thread is a Metal-owned queue; blocking
+//           it 44-80 ms per blit stalls every other completion handler on the
+//           queue (including the game's own).
+//   async = commit the blit and present from the blit cb's OWN completion
+//           handler; the handler thread returns immediately. gInterpPending
+//           still keeps exactly one interpolated frame in flight, cleared by
+//           the blit's completion handler (or by @finally if we never commit).
 static void Civ7InterpBlit(id layer, float interval, id<MTLCommandBuffer> cb) {
+    BOOL async = (atomic_load(&gBlitMode) == 1);
+    BOOL handedOff = NO;  // async + committed: the completion handler owns pending-clear
     @try {
         if (!gSwitchOn || gFiDead || !gFI || !gFiTex || !gQueue || !layer) return;
         if (cb && cb.status != MTLCommandBufferStatusCompleted) return;
-        // Fresh pooled drawable for the interpolated frame.
+        // Fresh pooled drawable for the interpolated frame (probe: pool wait).
+        CFAbsoluteTime tn0 = CFAbsoluteTimeGetCurrent();
         id nd = ((id (*)(id, SEL))objc_msgSend)(layer, NSSelectorFromString(@"nextDrawable"));
+        CFAbsoluteTime tn1 = CFAbsoluteTimeGetCurrent();
+        atomic_fetch_add(&gNdUs, (unsigned long long)((tn1 - tn0) * 1e6));
+        atomic_fetch_add(&gNdN, 1);
         if (!nd) { atomic_fetch_add(&gSkipNoDr, 1); return; }
         id<MTLTexture> nt = [nd respondsToSelector:@selector(texture)] ? [(id<Civ7Drawable>)nd texture] : nil;
         if (!nt || (NSUInteger)nt.width != gFiW || (NSUInteger)nt.height != gFiH ||
@@ -603,7 +662,7 @@ static void Civ7InterpBlit(id layer, float interval, id<MTLCommandBuffer> cb) {
             }
             return;
         }
-        // Blit FI output -> drawable, bounded wait (blit-only work; cannot deadlock).
+        // Blit FI output -> drawable.
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
         id<MTLCommandBuffer> bcb = [gQueue commandBuffer];
         if (!bcb) { atomic_fetch_add(&gSkipNoCb, 1); return; }
@@ -614,25 +673,34 @@ static void Civ7InterpBlit(id layer, float interval, id<MTLCommandBuffer> cb) {
                  toTexture:nt destinationSlice:0 destinationLevel:0
           destinationOrigin:MTLOriginMake(0, 0, 0)];
         [b endEncoding];
-        [bcb commit];
-        [bcb waitUntilCompleted];
-        atomic_fetch_add(&gBlitUs, (unsigned long long)((CFAbsoluteTimeGetCurrent() - t0) * 1e6));
-        // Present between real frames: half of the measured real-present interval (capped at 33 ms).
-        SEL minSel = NSSelectorFromString(@"presentDrawable:afterMinimumDuration:");
-        if (gPresentMinOrig && interval > 0.0f) {
-            ((void (*)(id, SEL, id, CFTimeInterval))gPresentMinOrig)(layer, minSel, nd,
-                (CFTimeInterval)MIN((double)interval / 2.0, 0.033));
-        } else if (gPresentOrig) {
-            ((void (*)(id, SEL, id))gPresentOrig)(layer, NSSelectorFromString(@"presentDrawable:"), nd);
+        if (async) {
+            // Attach BEFORE commit (Metal asserts otherwise), then commit and
+            // return: the handler thread is never blocked on GPU work.
+            [bcb addCompletedHandler:^(id<MTLCommandBuffer> bc) {
+                CFAbsoluteTime t1 = CFAbsoluteTimeGetCurrent();
+                atomic_fetch_add(&gBlitUs, (unsigned long long)((t1 - t0) * 1e6));
+                atomic_fetch_add(&gBlitN, 1);
+                @try {
+                    Civ7PresentInterp(layer, nd, interval);
+                } @catch (NSException *e) {
+                    Civ7Log(@"interp present error: %@", e.reason);
+                }
+                atomic_store(&gInterpPending, 0u);
+            }];
+            [bcb commit];
+            handedOff = YES;
         } else {
-            ((void (*)(id, SEL, id))objc_msgSend)(layer, NSSelectorFromString(@"presentDrawable:"), nd);
+            [bcb commit];
+            [bcb waitUntilCompleted];
+            atomic_fetch_add(&gBlitUs, (unsigned long long)((CFAbsoluteTimeGetCurrent() - t0) * 1e6));
+            atomic_fetch_add(&gBlitN, 1);
+            Civ7PresentInterp(layer, nd, interval);
         }
-        atomic_fetch_add(&gInterpPresents, 1);
     } @catch (NSException *e) {
         Civ7Log(@"interp blit error (interpolation disabled): %@", e.reason);
         gFiDead = YES;
     } @finally {
-        atomic_store(&gInterpPending, 0u);
+        if (!handedOff) atomic_store(&gInterpPending, 0u);
     }
 }
 
@@ -690,10 +758,22 @@ static void Civ7StatsTick(void) {
                 now ? @"ON" : @"OFF", path ?: @"(none)");
     }
 
+    // Hot-reload the blit-mode switch (async default; "wait"/"0"/"sync"/"legacy"
+    // reverts to the legacy blocking path without reinstall — A/B in one session).
+    int mode = Civ7ReadBlitMode();
+    if (mode != atomic_load(&gBlitMode)) {
+        atomic_store(&gBlitMode, mode);
+        Civ7Log(@"blit mode changed: %@", mode ? @"async" : @"wait");
+    }
+
     unsigned enc = atomic_load(&gEncCalls);
     unsigned real = atomic_load(&gRealPresents);
     unsigned interp = atomic_load(&gInterpPresents);
-    double blitMs = interp ? (double)atomic_load(&gBlitUs) / 1e3 / (double)interp : 0.0;
+    unsigned blitN = atomic_load(&gBlitN);
+    unsigned long long blitUs = atomic_load(&gBlitUs);
+    unsigned ndN = atomic_load(&gNdN);
+    double blitMs = blitN ? (double)blitUs / 1e3 / (double)blitN : 0.0;
+    double ndMs = ndN ? (double)atomic_load(&gNdUs) / 1e3 / (double)ndN : 0.0;
     id s = gScaler;
     NSString *dims = @"-";
     if (s) {
@@ -705,12 +785,15 @@ static void Civ7StatsTick(void) {
         } @catch (__unused NSException *e) {}
     }
     Civ7Log(@"stats real=%u cbp=%u interp=%u enc=%u skip(pend/nodr/size/nocb)=%u/%u/%u/%u "
-            "p2(supDev/supM4/newFI/nilRet)=%u/%u/%u/%u cbCommitSkip=%u blitAvgMs=%.2f state=%@ scaler=%@ dims=%@ layer=%@",
+            "p2(supDev/supM4/newFI/nilRet)=%u/%u/%u/%u cbCommitSkip=%u blitAvgMs=%.2f blitN=%u blitSumUs=%llu "
+            "ndAvgMs=%.2f ndN=%u mode=%@ state=%@ scaler=%@ dims=%@ layer=%@",
             real, atomic_load(&gCbPresentFired), interp, enc,
             atomic_load(&gSkipPending), atomic_load(&gSkipNoDr), atomic_load(&gSkipSize), atomic_load(&gSkipNoCb),
             atomic_load(&gP2SupDev), atomic_load(&gP2SupM4), atomic_load(&gP2NewFI), atomic_load(&gP2NewFIRetNil),
             atomic_load(&gCbCommitSeen),
-            blitMs, Civ7StateString(), s ? NSStringFromClass([s class]) : @"none", dims,
+            blitMs, blitN, blitUs, ndMs, ndN,
+            atomic_load(&gBlitMode) ? @"async" : @"wait",
+            Civ7StateString(), s ? NSStringFromClass([s class]) : @"none", dims,
             gGameLayer ? NSStringFromClass([gGameLayer class]) : @"none");
 }
 
@@ -719,6 +802,7 @@ static void Civ7StatsTick(void) {
 // ---------------------------------------------------------------------------
 __attribute__((constructor)) static void Civ7FiInit(void) {
     Civ7Log(@"shim loaded (MetalFX overrides; P1 probes + P2 counts + FI in one build)");
+    atomic_store(&gBlitMode, Civ7ReadBlitMode());
     // Fallback channel: fully-static NSLog (no dynamic args -> no iOS redaction)
     // lands in the dvt launch stderr stream even if os_log streaming misses this
     // dylib. Start/end markers prove the constructor ran and completed.
@@ -729,6 +813,8 @@ __attribute__((constructor)) static void Civ7FiInit(void) {
     gSwitchOn = (r == 1);
     Civ7Log(@"switch=%@ (%s path=%@)", gSwitchOn ? @"ON" : @"OFF",
             r < 0 ? "no switch file; P1/P2 still log" : "file content decides", path ?: @"(none)");
+    Civ7Log(@"blit mode=%@ (civ7blit.txt; wait=legacy blocking path, async=fix)",
+            atomic_load(&gBlitMode) ? @"async" : @"wait");
 
     // P2: frame-interpolator descriptor probes.
     Class fd = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
