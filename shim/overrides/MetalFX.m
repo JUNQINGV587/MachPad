@@ -148,6 +148,7 @@ static BOOL            gFirstFmtMismatchLogged = NO;
 
 static atomic_uint gEncCalls, gRealPresents, gInterpPresents;
 static atomic_uint gP2SupDev, gP2SupM4, gP2NewFI, gP2NewFIRetNil;
+static atomic_uint gP2NewTS;            // descriptor newTemporalScalerWithDevice: calls
 static atomic_uint gSkipPending, gSkipNoDr, gSkipSize, gSkipNoCb;
 static atomic_ullong gBlitUs;
 static atomic_uint gCbPresentFired;   // presents observed on the game command buffer's class
@@ -156,7 +157,7 @@ static atomic_uint gInterpPending;    // an interpolated blit+present is in flig
 
 // Saved original IMPs
 static IMP gEncOrig, gResetOrig, gPresentOrig, gPresentMinOrig,
-          gSupDevOrig, gSupM4Orig, gNewFIOrig;
+          gSupDevOrig, gSupM4Orig, gNewFIOrig, gNewTSOrig;
 static IMP gCbPresentOrig, gCbPresentAtOrig, gCbPresentMinOrig, gNextDrawableOrig;
 static BOOL gCbHookDone;              // cmbuffer class hooks already installed
 static id gGameLayer;                 // the game's CAMetalLayer (captured via nextDrawable)
@@ -517,6 +518,32 @@ static id Civ7NewFI(id self, SEL _cmd, id<MTLDevice> device) {
     return fi;
 }
 
+// P1 capture: MTLFXTemporalScaler is a @protocol, so NSClassFromString on it is
+// always nil and class_getInstanceMethod can never find encodeToCommandBuffer:.
+// The concrete scaler class is only knowable once the descriptor factory
+// returns an instance. Hook -[MTLFXTemporalScalerDescriptor newTemporalScalerWithDevice:],
+// keep the returned instance in gScaler, then swizzle encodeToCommandBuffer:/setReset:
+// on its concrete class (object_getClass) so P1 probes and FI input wiring fire.
+static id Civ7NewTemporalScaler(id self, SEL _cmd, id<MTLDevice> device) {
+    id scaler = ((id (*)(id, SEL, id<MTLDevice>))gNewTSOrig)(self, _cmd, device);
+    unsigned n = atomic_fetch_add(&gP2NewTS, 1) + 1;
+    if (n <= 3) Civ7Log(@"P1 -[MTLFXTemporalScalerDescriptor newTemporalScalerWithDevice:] call #%u -> %@",
+                        n, scaler ? @"non-nil" : @"nil");
+    if (scaler) {
+        gScaler = scaler;  // latest instance wins (render-thread owned; game keeps it alive)
+        Class tsCls = object_getClass(scaler);
+        if (tsCls && !gEncOrig) {
+            Method me = class_getInstanceMethod(tsCls, @selector(encodeToCommandBuffer:));
+            if (me) gEncOrig = method_setImplementation(me, (IMP)Civ7Encode);
+            Method mr = class_getInstanceMethod(tsCls, NSSelectorFromString(@"setReset:"));
+            if (mr) gResetOrig = method_setImplementation(mr, (IMP)Civ7SetReset);
+            Civ7Log(@"P1 hooks installed on scaler concrete class %@ (encode=%@ setReset=%@)",
+                    NSStringFromClass(tsCls), gEncOrig ? @"Y" : @"n", gResetOrig ? @"Y" : @"n");
+        }
+    }
+    return scaler;
+}
+
 // Interpolated-frame blit+present. Runs on the game cb's completion-handler
 // thread: gFiTex is only valid once the cb carrying the FI encoding has
 // finished on the GPU. Racing it would tear; requiring "Completed at present
@@ -692,17 +719,19 @@ __attribute__((constructor)) static void Civ7FiInit(void) {
         Civ7Log(@"MTLFXFrameInterpolatorDescriptor class not found; P2 disabled");
     }
 
-    // P1 + FI: the game's temporal scaler.
-    Class ts = NSClassFromString(@"MTLFXTemporalScaler");
-    if (ts) {
-        Method me = class_getInstanceMethod(ts, @selector(encodeToCommandBuffer:));
-        if (me) gEncOrig = method_setImplementation(me, (IMP)Civ7Encode);
-        Method mr = class_getInstanceMethod(ts, NSSelectorFromString(@"setReset:"));
-        if (mr) gResetOrig = method_setImplementation(mr, (IMP)Civ7SetReset);
-        Civ7Log(@"P1/FI hooks installed on MTLFXTemporalScaler (encode=%@ setReset=%@)",
-                gEncOrig ? @"Y" : @"n", gResetOrig ? @"Y" : @"n");
+    // P1 + FI: the game's temporal scaler. MTLFXTemporalScaler is a @protocol, so
+    // NSClassFromString on it is always nil. Hook the descriptor's factory instead;
+    // Civ7NewTemporalScaler captures the concrete instance and installs the
+    // encode/setReset hooks on its real class when the game creates its scaler.
+    Class tsd = NSClassFromString(@"MTLFXTemporalScalerDescriptor");
+    if (tsd) {
+        Method mf = class_getInstanceMethod(tsd, NSSelectorFromString(@"newTemporalScalerWithDevice:"));
+        if (mf) gNewTSOrig = method_setImplementation(mf, (IMP)Civ7NewTemporalScaler);
+        Civ7Log(@"P1 descriptor factory hook installed (newTemporalScalerWithDevice=%@); "
+                @"scaler encode/setReset hooks install on first instance",
+                gNewTSOrig ? @"Y" : @"n");
     } else {
-        Civ7Log(@"MTLFXTemporalScaler class not found; P1 disabled (needs UpscalingAA=Temporal)");
+        Civ7Log(@"MTLFXTemporalScalerDescriptor class not found; P1 disabled");
     }
 
     // Present boundary: interpolated frames go out here.
