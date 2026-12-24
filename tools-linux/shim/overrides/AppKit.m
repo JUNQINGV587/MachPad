@@ -226,7 +226,6 @@ static BOOL ShimTouchMapMode(void) {
 @interface ShimHostView : UIView <UIGestureRecognizerDelegate>
 @property (weak) NSView *nsView;
 @property BOOL pointerInside;
-@property (nonatomic) BOOL longPressFired;  // set while a hold's right click stands in for this touch's left press
 @property (nonatomic) BOOL leftDown;
 @property (nonatomic) NSUInteger touchCount;
 @property (nonatomic) BOOL multiTouch;
@@ -399,13 +398,11 @@ SHIM_RESOLVE
         return;
     }
     self.multiTouch = NO;
-    self.longPressFired = NO;  // a new touch never inherits the previous hold's suppression
     self.leftDown = YES;
     [self send:@selector(mouseDown:) type:NSEventTypeLeftMouseDown touches:t];
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
     if (self.multiTouch || self.touchCount >= 2) return;
-    if (self.longPressFired) return;  // after the synthesized right click, sliding must not drag the map
     [self send:@selector(mouseDragged:) type:NSEventTypeLeftMouseDragged touches:t];
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
@@ -414,7 +411,6 @@ SHIM_RESOLVE
         if (self.touchCount == 0) self.multiTouch = NO;
         return;
     }
-    if (self.longPressFired) { self.longPressFired = NO; return; }  // the hold already closed the left button
     if (self.leftDown) {
         self.leftDown = NO;
         [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t];
@@ -426,7 +422,6 @@ SHIM_RESOLVE
         if (self.touchCount == 0) self.multiTouch = NO;
         return;
     }
-    if (self.longPressFired) { self.longPressFired = NO; self.leftDown = NO; return; }
     if (self.leftDown) {
         self.leftDown = NO;
         [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t];
@@ -471,13 +466,6 @@ SHIM_RESOLVE
     [self addGestureRecognizer:smart];
     // mouse/trackpad pointer hover -> mouseMoved
     [self addGestureRecognizer:[[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)]];
-    // one-finger hold -> right click (Civ7 tutorial: "right click a destination" to move a unit)
-    UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(shimLongPress:)];
-    hold.minimumPressDuration = 0.55;
-    hold.allowableMovement = 10;
-    hold.numberOfTouchesRequired = 1;
-    hold.cancelsTouchesInView = NO;  // touches keep flowing; touchesEnded stays the only other left-up source
-    [self addGestureRecognizer:hold];
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
@@ -586,29 +574,6 @@ SHIM_RESOLVE
 }
 - (void)hover:(UIHoverGestureRecognizer *)g {
     ShimDispatch([self eventOfType:NSEventTypeMouseMoved at:[g locationInView:self]]);
-}
-- (void)shimLongPress:(UILongPressGestureRecognizer *)g {
-    if (g.state != UIGestureRecognizerStateBegan) return;
-    if (g.numberOfTouches != 1) return;  // a second finger belongs to scrolling, never to the right click
-    CGPoint p = [g locationInView:self];
-    self.longPressFired = YES;
-    NSLog(@"SHIM long-press right click at %.1f,%.1f", p.x, p.y);
-    // close the left press touchesBegan started, then fire a full right click at the hold point
-    if (self.leftDown) {
-        self.leftDown = NO;
-        NSEvent *e = [self eventOfType:NSEventTypeLeftMouseUp at:p];
-        e.clickCount = 1;
-        ShimDispatch(e);
-    }
-    NSEvent *e;
-    e = [self eventOfType:NSEventTypeRightMouseDown at:p];
-    e.clickCount = 1;
-    e.buttonNumber = 1;  // AppKit reports the right button as button 1
-    ShimDispatch(e);
-    e = [self eventOfType:NSEventTypeRightMouseUp at:p];
-    e.clickCount = 1;
-    e.buttonNumber = 1;
-    ShimDispatch(e);
 }
 @end
 
