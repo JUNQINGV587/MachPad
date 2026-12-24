@@ -2,7 +2,10 @@
 
 Status: **PoC validated** (2026-12-22) on an iPad Pro 13" M5 (iPadOS 27.4) driven from Linux.
 Verified: HelloUIKit (UIKit + Scene lifecycle), an AppKit+Metal probe, and a small Cocoa app converted by
-`tools-linux/convert_app.py`. **No real game has been tested yet.**
+`tools-linux/convert_app.py` — and as of 2026-12-24, one real commercial game (own arm64 macOS copy,
+full 32.5 GB package), converted by the Linux toolchain, signed with xtool and installed with
+`pymobiledevice3 apps install --streaming`. It reaches turn 8 in-game; ~19–20 fps at native 2752×2064,
+~42–45 fps at Render Scale 0.5 + MetalFX temporal upscaling (GraphicsOptions.txt: `UpscalingAA 6`).
 
 ## 1. Host prerequisites
 
@@ -150,12 +153,12 @@ Expected log: `PROBE device OK queue OK layer OK`, `PROBE runtime shader OK`, `P
   its first section, `xtool` later fails with `insufficient room to write code signature load command`.
   Build app binaries with `-Wl,-rpath,@executable_path/Frameworks` (then no rpath is added), or ensure slack.
 - **`dyld: mis-aligned LINKEDIT string pool`.** LIEF's rewrite can leave `LC_SYMTAB.stroff` at a non-8-byte
-  offset (seen on Civilization VII: main binary, `libMediaDecoders.Mac.dylib`, `libsteam_api.dylib`). The
+  offset (seen on a large game: main binary, `libMediaDecoders.Mac.dylib`, `libsteam_api.dylib`). The
   converter now re-aligns after the LIEF write; for an app converted by an older build, call
   `macho.align_string_pool` on every Mach-O before re-signing.
 - **Huge IPAs exceed xtool's RAM.** `xtool install`'s uploader (`IPAUploader.upload`) reads the whole signed
   IPA into memory (`Data(contentsOf:)`). A 30+ GB game fails in `Connecting` with
-  `Cannot allocate memory` even on a 16 GB machine. Workaround used for Civilization VII: while `xtool
+  `Cannot allocate memory` even on a 16 GB machine. Workaround used for a large game: while `xtool
   install` is signing/packaging, hardlink the signed IPA out of
   `~/.cache/xtool/pid-*/dir-staging-*/staging/app.ipa` (it is deleted when the command exits), then install
   it with `pymobiledevice3 apps install --streaming <signed.ipa>` (streams zip entries; ~21 min for 31 GB
@@ -168,11 +171,36 @@ Expected log: `PROBE device OK queue OK layer OK`, `PROBE runtime shader OK`, `P
 - **zip missing** on minimal hosts → `convert_app.py` uses Python's `zipfile`; the example script does too.
 - **anisette 503** → set `XTL_OMNISETTE_URL=https://ani.sidestore.app`.
 - **iPadOS 17.0** is the minimum deployed target; the tests used iPadOS 27.4 (build 24D5036h, ProductType iPad17,3).
+- **Dynamic-library injection needs the bundle.** Under free-team signing the `DYLD_INSERT_LIBRARIES` env
+  var is ignored; a dylib in the app container's `Documents/` fails to `dlopen` with `code signature
+  invalid`. Only a dylib inside the app bundle (in `Frameworks/`, referenced from the main binary via
+  `@rpath` `LC_LOAD_DYLIB`) is loaded. A same-bundle-id mini carrier (main binary + `Frameworks/` + ~7 Mac
+  dylibs, ~33 MB) signs and installs in <4 minutes — far below the ~21 minutes for the full package — and
+  updating it under the same bundle id keeps the data container and saves. The free team's 3 app slots
+  include the test app.
+- **Device /tmp quota (EDQUOT).** `pymobiledevice3 syslog live` without a filter let a game that logs
+  heavily (~5 MB/s of os_log) fill the device's `/tmp` until writes hit `EDQUOT` (Errno 122); from then on
+  every syslog capture came back 0 bytes. Always pass `--match` and cap the run at ≤60 s; after fetching,
+  the file is non-empty and PNG screenshots contain an `IEND` chunk. On 0-byte captures, check the quota
+  first and clear stale directories in the device's `/tmp`.
+- **os_log's default level never reaches syslog.** `os_log(OS_LOG_DEFAULT)` at the default level does not
+  appear in syslog, and `dvt launch --stream` only captures stdout/stderr (NSLog format) — it does not
+  relay os_log from custom subsystems. For collectable logs use
+  `os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_INFO, "… %{public}@")` or NSLog, and add static start/end
+  markers to verify the channel end-to-end.
+- **MetalFX frame interpolation (prototype in `shim/overrides/MetalFX.m`).** Switch files live in the
+  app's `Documents/` or `Library/Application Support/` dir (names are in the shim's source; `1`/`on`/
+  `true`/`yes` = ON, default OFF); a second switch file selects async (default) / sync blit. Measured at
+  Render Scale 0.5: FI on gives
+  25–27 fps vs 42–45 fps with FI off — the GPU is already saturated, so it is a net loss and FI stays OFF
+  by default. The interpolation counter climbs but CAFPS does not (interpolated frames never reach the
+  screen; root cause not identified). Note: `MTLFXTemporalScaler` is an `@protocol`, so
+  `NSClassFromString` returning nil for it is normal — look up the descriptor class instead.
 
 ## 7. Limits and next steps
 
-- Tested only on small apps; a real game needs an **arm64 macOS build** of a copy you own. Intel-only/32-bit,
-  Mono/JIT, DRM/anti-tamper, and store-client checks are out of scope.
+- A real game needs an **arm64 macOS build** of a copy you own. Intel-only/32-bit, Mono/JIT,
+  DRM/anti-tamper, and store-client checks are out of scope.
 - Free Apple IDs get only free entitlements; `com.apple.developer.kernel.increased-memory-limit` and extended
   address space need a paid team or pre-set entitlements (large games may need this).
 - Getting a macOS build from Steam: `steamcmd +@sSteamCmdForcePlatformType macos +login <acct> +app_update <id>`

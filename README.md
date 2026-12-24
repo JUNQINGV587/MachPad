@@ -4,7 +4,7 @@
 
 MachPad is a community fork of [zorrobyte/macos-on-ios-public](https://github.com/zorrobyte/macos-on-ios-public) (MIT) that moves the conversion toolchain off macOS. It retags arm64 macOS binaries as iOS, generates UIKit-backed shims for AppKit/Foundation, packages an unsigned IPA, and lets [xtool](https://github.com/xtool-org/xtool) sign and install it with a free Apple ID.
 
-**Status (2026-12-22):** the no-Mac path is proven end-to-end on an iPad Pro 13" M5 (iPadOS 27.4) from a Linux host and a Bazzite handheld. Real games (e.g. UE5 titles) are **not yet tested** — the validated apps are minimal probes and a small Cocoa app.
+**Status (2026-12-24):** the no-Mac path is proven end-to-end on an iPad Pro 13" M5 (iPadOS 27.4) from a Linux host and a Bazzite handheld. One real commercial game (own arm64 macOS copy, full 32.5 GB package) is now validated: converted by the Linux toolchain, signed with xtool, installed with `pymobiledevice3 apps install --streaming`; it reaches turn 8 in-game at ~19–20 fps native (2752×2064) and ~42–45 fps at Render Scale 0.5 + MetalFX temporal upscaling (`UpscalingAA 6`).
 
 | AppKit + Metal probe | Converted Cocoa app | HelloUIKit |
 | --- | --- | --- |
@@ -59,7 +59,7 @@ bash examples/probe-linux/build.sh
 
 ## Known limits
 
-- Verified only with small apps. A real game must be an arm64 macOS build of a copy you own; 32-bit/Intel-only, Mono/JIT, and DRM/store-client checks are out of scope.
+- A real game must be an arm64 macOS build of a copy you own; 32-bit/Intel-only, Mono/JIT, and DRM/store-client checks remain out of scope.
 - Free Apple ID profiles only get free entitlements; `com.apple.developer.kernel.increased-memory-limit` / extended address space need a paid team (or pre-signed entitlements).
 - AppKit shim gaps: root view is black by default and many controls (e.g. `NSButton`, `NSTextField`) are stubs — self-drawn layers work, and games that render themselves are the target.
 - `xtool install` can hang after `[Installing] 100%` when replacing a running app; uninstall first and wrap it in `timeout`.

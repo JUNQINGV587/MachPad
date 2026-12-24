@@ -1,8 +1,11 @@
 # Linux 工具链：没有 Mac，把 macOS arm64 应用转成 iPad 应用
 
-状态：**2026-12-22 已实机验证**（iPad Pro 13" M5，iPadOS 27.4），全程在 Linux 上完成。
-已通过：HelloUIKit（UIKit + Scene 生命周期）、AppKit+Metal 探针、由 `tools-linux/convert_app.py`
-转换的 Cocoa Mini 应用。**尚未测试任何真实游戏。**
+状态：**2026-12-22 已实机验证**（iPad Pro 13" M5，iPadOS 27.4），全程在 Linux 上完成；
+**2026-12-24 完成真实商业游戏验证**：一款自有的 arm64 macOS 版、全量 32.5 GB 包的游戏，
+Linux 工具链转换、xtool 签名、`pymobiledevice3 apps install --streaming` 安装；进第 8 回合局内，
+原生 2752×2064 约 19–20fps，Render Scale 0.5 + MetalFX 时间性升采样（GraphicsOptions.txt：`UpscalingAA 6`）
+约 42–45fps。此前已通过：HelloUIKit（UIKit + Scene 生命周期）、AppKit+Metal 探针、由
+`tools-linux/convert_app.py` 转换的 Cocoa Mini 应用。
 
 ## 1. 主机准备
 
@@ -144,12 +147,12 @@ idevicesyslog -u <UDID> | grep PROBE
 - **签名空间**：转换器新增 `LC_RPATH` 时，若原可执行文件 load commands 与首个 section 间只剩很少空隙，
   xtool 签名会报 `insufficient room to write code signature load command`。编译应用时加
   `-Wl,-rpath,@executable_path/Frameworks`（转换器就不再追加）或预留足够空间。
-- **`dyld: mis-aligned LINKEDIT string pool`**：LIEF 重写后 `LC_SYMTAB.stroff` 可能不是 8 的倍数（文明 VII
+- **`dyld: mis-aligned LINKEDIT string pool`**：LIEF 重写后 `LC_SYMTAB.stroff` 可能不是 8 的倍数（某大型游戏
   的主程序、`libMediaDecoders.Mac.dylib`、`libsteam_api.dylib` 都出现过）。转换器现在在 LIEF 写回后重新
   对齐；旧版转换出的 App 可在重签前对所有 Mach-O 调用 `macho.align_string_pool`。
 - **超大 IPA 撑爆 xtool 内存**：`xtool install` 的上传器（`IPAUploader.upload`）用 `Data(contentsOf:)`
   把整份签名 IPA 读进内存。30+ GB 的游戏即使在 16 GB 机器上也会在 `Connecting` 阶段报
-  `Cannot allocate memory`。文明 VII 的绕法：在 `xtool install` 签名/打包期间，把
+  `Cannot allocate memory`。某大型游戏的绕法：在 `xtool install` 签名/打包期间，把
   `~/.cache/xtool/pid-*/dir-staging-*/staging/app.ipa` 硬链接出来（命令退出时会删掉），再用
   `pymobiledevice3 apps install --streaming <signed.ipa>` 安装（按 zip 条目流式传输；31 GB 经 USB 约 21 分钟）。
 - **长任务要能扛住 SSH 断开**：`setsid`/`nohup` 仍属于 logind 会话作用域，SSH 一断就被杀。在 Bazzite 上
@@ -159,11 +162,30 @@ idevicesyslog -u <UDID> | grep PROBE
 - **缺 zip**：`convert_app.py` 与示例脚本都用 Python `zipfile` 打包。
 - **anisette 503**：设 `XTL_OMNISETTE_URL=https://ani.sidestore.app`。
 - 最低部署目标 iPadOS 17.0；实测 iPadOS 27.4（build 24D5036h，ProductType iPad17,3）。
+- **动态库注入必须进 bundle**：免费团队签名下环境变量 `DYLD_INSERT_LIBRARIES` 不生效；把 dylib 放进容器
+  `Documents/` 再 `dlopen` 报 `code signature invalid`。只有放进 app bundle（`Frameworks/`，主二进制以
+  `@rpath` 的 `LC_LOAD_DYLIB` 引用）才会被加载。同 bundle id 的迷你载体（主二进制 + `Frameworks/` + 约 7 个
+  Mac dylib，约 33 MB）签名安装 <4 分钟，远小于全量约 21 分钟；同 bundle id 更新会保留数据容器与存档。
+  免费团队的 3 个 App 名额包含测试 App。
+- **设备 /tmp 配额（EDQUOT）**：`pymobiledevice3 syslog live` 不加过滤时，日志量大的游戏（os_log 洪峰
+  约 5 MB/s）会把设备 `/tmp` 写满到 `EDQUOT`（Errno 122），之后 syslog 输出全为 0 字节。必须加
+  `--match` 过滤并限时 ≤60s；取回后确认文件非空、PNG 截图含 `IEND` 块。0 字节先查配额，并清理设备
+  `/tmp` 里的旧目录。
+- **os_log 的 default 级进不了 syslog**：`os_log(OS_LOG_DEFAULT)` 的 default 级不会出现在 syslog；
+  `dvt launch --stream` 只收 stdout/stderr（NSLog 格式），不中继自定义 subsystem 的 os_log。要可采集的
+  日志，用 `os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_INFO, "… %{public}@")` 或 NSLog，并加静态首/尾
+  标记验证通道。
+- **MetalFX 帧插值（`shim/overrides/MetalFX.m` 的原型）**：开关文件放在应用的 `Documents/` 或
+  `Library/Application Support/` 目录下（文件名见该 shim 源码；`1`/`on`/`true`/`yes` = 开，缺省关）；
+  另一个开关文件切换 async（默认）/sync。实测 Render Scale 0.5 下 FI 开 25–27fps < FI 关 42–45fps
+  （GPU 已饱和，负收益），
+  缺省保持 OFF；插值计数在涨但 CAFPS 不加（插值帧未上屏，根因未定位）。注意：`MTLFXTemporalScaler` 是
+  `@protocol`，`NSClassFromString` 返回 nil 属正常，要查描述符类。
 
 ## 7. 局限与下一步
 
-- 只验证过小型应用。真实游戏需要你**自有的 arm64 macOS 版本**；Intel-only/32 位、Mono/JIT、DRM/反篡改、
-  商店客户端校验均不在范围内。
+- 真实游戏需要你**自有的 arm64 macOS 版本**；Intel-only/32 位、Mono/JIT、DRM/反篡改、商店客户端校验
+  均不在范围内。
 - 免费 Apple ID 只能获取免费 entitlements；`com.apple.developer.kernel.increased-memory-limit` 与扩展地址空间
   需要付费团队或预置 entitlements（大游戏可能需要）。
 - 从 Steam 获取 macOS 版：`steamcmd +@sSteamCmdForcePlatformType macos +login <账号> +app_update <id>`，或
