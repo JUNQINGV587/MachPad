@@ -986,6 +986,22 @@ EXPORT FILE *freopen(const char *path, const char *mode, FILE *stream) {
     return real(Redirect(path, buf, sizeof buf), mode, stream);
 }
 
+// MARK: Case-sensitivity probe. Mac engines ask whether the filesystem is case-sensitive with
+// pathconf(_PC_CASE_SENSITIVE) before loading and refuse to run on a case-sensitive volume; the
+// iPad app container's APFS is case-sensitive, so the engine aborts with a "case-sensitive file
+// systems" alert. The shim already presents a case-insensitive view of the bundle (Redirect /
+// FixCase), so report 1 (case-insensitive) for that name and pass every other name through to
+// the real pathconf untouched. Pure C on purpose: pathconf can be called during dyld
+// initialization, where Foundation must not run (see the config section above).
+#ifndef _PC_CASE_SENSITIVE
+#define _PC_CASE_SENSITIVE 11  // iOS SDK sys/unistd.h; fallback if a toolchain hides the define
+#endif
+EXPORT long pathconf(const char *path, int name) {
+    REAL(long, "pathconf", const char *, int);
+    if (name == _PC_CASE_SENSITIVE) return 1;  // report case-insensitive
+    return real(path, name);
+}
+
 // MARK: reported RAM (Info.plist SHIMReportedMemoryGB). Some engines size their address-space
 // reservations from RAM; a constrained device may need to report less.
 // NSProcessInfo.physicalMemory is handled in RuntimeHooks.
