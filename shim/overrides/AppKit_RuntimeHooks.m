@@ -61,6 +61,34 @@ static NSString *ShimExecutablePath(NSBundle *self, SEL _cmd) {
     return [gMacRoot stringByAppendingFormat:@"/Contents/MacOS/%@", real.lastPathComponent];
 }
 
+// UE's loader asks the main bundle for the framework/plugin/support directories. Those
+// NSBundle accessors are macOS-only (iOS lacks them), so install an implementation either
+// way -- swizzle when the selector exists, add it when it does not -- reporting the Mac tree
+// for the main bundle; any other bundle falls through to the original (nil when added).
+static IMP gPrivateFrameworksPath, gBuiltInPlugInsPath, gSharedFrameworksPath, gSharedSupportPath;
+static NSString *ShimMacTreePath(NSBundle *self, SEL _cmd, IMP orig, NSString *dir) {
+    if (self != NSBundle.mainBundle || !gMacRoot) return orig ? ((NSString *(*)(id, SEL))orig)(self, _cmd) : nil;
+    return [gMacRoot stringByAppendingPathComponent:dir];
+}
+static NSString *ShimPrivateFrameworksPath(NSBundle *self, SEL _cmd) {
+    return ShimMacTreePath(self, _cmd, gPrivateFrameworksPath, @"Contents/Frameworks");
+}
+static NSString *ShimBuiltInPlugInsPath(NSBundle *self, SEL _cmd) {
+    return ShimMacTreePath(self, _cmd, gBuiltInPlugInsPath, @"Contents/PlugIns");
+}
+static NSString *ShimSharedFrameworksPath(NSBundle *self, SEL _cmd) {
+    return ShimMacTreePath(self, _cmd, gSharedFrameworksPath, @"Contents/SharedFrameworks");
+}
+static NSString *ShimSharedSupportPath(NSBundle *self, SEL _cmd) {
+    return ShimMacTreePath(self, _cmd, gSharedSupportPath, @"Contents/SharedSupport");
+}
+static IMP ShimInstallBundlePathMethod(SEL sel, IMP imp) {
+    Method m = class_getInstanceMethod(NSBundle.class, sel);
+    if (m) return method_setImplementation(m, imp);
+    class_addMethod(NSBundle.class, sel, imp, "@@:");
+    return NULL;
+}
+
 // URL variants report the same Mac paths (No Man's Sky: resourceURL.path + "/GAMEDATA").
 static IMP gBundleURL, gExecutableURL, gResourceURL;
 static NSURL *ShimBundleURL(NSBundle *self, SEL _cmd) {
@@ -115,6 +143,10 @@ __attribute__((constructor)) static void ShimRuntimeInit(void) {
         gExecutableURL = method_setImplementation(class_getInstanceMethod(NSBundle.class, @selector(executableURL)), (IMP)ShimExecutableURL);
         gPathForResource = method_setImplementation(class_getInstanceMethod(NSBundle.class, @selector(pathForResource:ofType:)), (IMP)ShimPathForResource);
         gURLForResource = method_setImplementation(class_getInstanceMethod(NSBundle.class, @selector(URLForResource:withExtension:)), (IMP)ShimURLForResource);
+        gPrivateFrameworksPath = ShimInstallBundlePathMethod(@selector(privateFrameworksPath), (IMP)ShimPrivateFrameworksPath);
+        gBuiltInPlugInsPath = ShimInstallBundlePathMethod(@selector(builtInPlugInsPath), (IMP)ShimBuiltInPlugInsPath);
+        gSharedFrameworksPath = ShimInstallBundlePathMethod(@selector(sharedFrameworksPath), (IMP)ShimSharedFrameworksPath);
+        gSharedSupportPath = ShimInstallBundlePathMethod(@selector(sharedSupportPath), (IMP)ShimSharedSupportPath);
         SHIMLog(@"SHIM bundle path -> %@", gMacRoot);
         // Diagnostic: games often dlopen their own libraries and hide the loader error.
         NSString *fw = [gMacRoot stringByAppendingPathComponent:@"Contents/Frameworks"];
