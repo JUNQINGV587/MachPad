@@ -756,6 +756,12 @@ long IOHIDValueGetIntegerValue(IOHIDValueRef ref) {
 // for the classes the engine looks for (AppleARMIODevice, IOAccelerator) and
 // answer its property queries.
 //
+// The engine then walks each service's CHILDREN to build the table it actually
+// uses (IORegistryEntryGetChildIterator, then per child IOMatchCategory /
+// CFBundleIdentifier / vendor-id / MetalPluginName / IOGLBundleName / model).
+// A service with no children leaves that table empty, so the GPU node also
+// carries one IOAccelerator child (SHIM_IOGPU_CHILD) carrying those properties.
+//
 // Everything here is CoreFoundation + mach only (no Foundation classes, no
 // IOKit headers). IOKit handles are mach_port_t — a 32-bit unsigned int on
 // arm64 — and io_object_t / io_iterator_t / io_service_t / io_registry_entry_t
@@ -769,6 +775,7 @@ typedef uint32_t ShimIOObject; /* io_object_t / io_iterator_t / io_service_t / i
 
 #define SHIM_IOGPU_ENTRY    ((ShimIOObject)0x1001) /* the fake GPU registry entry */
 #define SHIM_IOPARENT_ENTRY ((ShimIOObject)0x1002) /* synthetic parent ("AppleARMIODevice" bus) */
+#define SHIM_IOGPU_CHILD    ((ShimIOObject)0x1003) /* IOAccelerator child of the GPU node */
 #define SHIM_IOIT_BASE      ((ShimIOObject)0x2000) /* iterator handles: base + slot + 1 */
 #define SHIM_IOIT_MAX       32
 
@@ -824,6 +831,29 @@ static CFTypeRef ShimIoGpuProp(CFStringRef key, CFAllocatorRef alloc) {
         return CFStringCreateWithCString(alloc, "Apple M5", kCFStringEncodingUTF8);
     if (CFStringCompare(key, CFSTR("name"), 0) == kCFCompareEqualTo)
         return CFStringCreateWithCString(alloc, "AGXAccelerator", kCFStringEncodingUTF8);
+    return NULL;
+}
+
+/* The IOAccelerator child's properties. The engine reads IOMatchCategory (must
+   compare equal to the CFString "IOAccelerator"), CFBundleIdentifier, vendor-id
+   (CFData, first 4 bytes little-endian), MetalPluginName, IOGLBundleName and
+   model. +1 owned value, NULL for keys this node does not carry. */
+static CFTypeRef ShimIoChildProp(CFStringRef key, CFAllocatorRef alloc) {
+    if (!key || CFGetTypeID(key) != CFStringGetTypeID()) return NULL;
+    if (CFStringCompare(key, CFSTR("IOMatchCategory"), 0) == kCFCompareEqualTo)
+        return CFStringCreateWithCString(alloc, "IOAccelerator", kCFStringEncodingUTF8);
+    if (CFStringCompare(key, CFSTR("CFBundleIdentifier"), 0) == kCFCompareEqualTo)
+        return CFStringCreateWithCString(alloc, "com.apple.AGXAccelerator", kCFStringEncodingUTF8);
+    if (CFStringCompare(key, CFSTR("vendor-id"), 0) == kCFCompareEqualTo) {
+        static const UInt8 vid[4] = { 0x6b, 0x10, 0x00, 0x00 }; /* 0x106b, little-endian */
+        return CFDataCreate(alloc, vid, (CFIndex)sizeof(vid));
+    }
+    if (CFStringCompare(key, CFSTR("MetalPluginName"), 0) == kCFCompareEqualTo)
+        return CFStringCreateWithCString(alloc, "AGXMetalG16P", kCFStringEncodingUTF8);
+    if (CFStringCompare(key, CFSTR("IOGLBundleName"), 0) == kCFCompareEqualTo)
+        return CFStringCreateWithCString(alloc, "AGXG16PGLDriver.bundle", kCFStringEncodingUTF8);
+    if (CFStringCompare(key, CFSTR("model"), 0) == kCFCompareEqualTo)
+        return CFStringCreateWithCString(alloc, "Apple M5", kCFStringEncodingUTF8);
     return NULL;
 }
 
@@ -898,6 +928,27 @@ kern_return_t IORegistryEntryCreateCFProperties(ShimIOObject entry, CFMutableDic
             if (vv) CFRelease(vv);
         }
         SHIMLog(@"SHIM IOKit CreateCFProperties gpu node -> 5 props");
+    } else if (entry == SHIM_IOGPU_CHILD) {
+        static const struct { const char *k, *v; } cprops[] = {
+            {"IOMatchCategory", "IOAccelerator"}, {"CFBundleIdentifier", "com.apple.AGXAccelerator"},
+            {"MetalPluginName", "AGXMetalG16P"}, {"IOGLBundleName", "AGXG16PGLDriver.bundle"},
+            {"model", "Apple M5"},
+        };
+        for (unsigned i = 0; i < sizeof(cprops) / sizeof(cprops[0]); i++) {
+            CFStringRef kk = CFStringCreateWithCString(alloc, cprops[i].k, kCFStringEncodingUTF8);
+            CFStringRef vv = CFStringCreateWithCString(alloc, cprops[i].v, kCFStringEncodingUTF8);
+            if (kk && vv) CFDictionarySetValue(d, kk, vv);
+            if (kk) CFRelease(kk);
+            if (vv) CFRelease(vv);
+        }
+        /* vendor-id is CFData, not a string: 4 bytes, little-endian 0x106b. */
+        CFTypeRef vid = ShimIoChildProp(CFSTR("vendor-id"), alloc);
+        if (vid) {
+            CFStringRef kk = CFStringCreateWithCString(alloc, "vendor-id", kCFStringEncodingUTF8);
+            if (kk) { CFDictionarySetValue(d, kk, vid); CFRelease(kk); }
+            CFRelease(vid);
+        }
+        SHIMLog(@"SHIM IOKit CreateCFProperties accelerator child -> 6 props");
     }
     /* Parent / unknown entries get an owned (empty) dictionary: callers CFRelease
        the result without a NULL check, so never hand back NULL here. */
@@ -910,6 +961,7 @@ CFTypeRef IORegistryEntrySearchCFProperty(ShimIOObject entry, const char *plane,
                                           CFAllocatorRef alloc, uint32_t options) {
     (void)plane; (void)options;
     if (entry == SHIM_IOGPU_ENTRY) return ShimIoGpuProp(key, alloc ? alloc : kCFAllocatorDefault);
+    if (entry == SHIM_IOGPU_CHILD) return ShimIoChildProp(key, alloc ? alloc : kCFAllocatorDefault);
     return NULL; /* parent / unknown: no such property */
 }
 
@@ -919,8 +971,12 @@ kern_return_t IORegistryEntryGetChildIterator(ShimIOObject entry, const char *pl
     if (!iterator) return KERN_FAILURE;
     if (entry == SHIM_IOPARENT_ENTRY) {
         *iterator = ShimIoIterNew(1, SHIM_IOGPU_ENTRY); /* the GPU is this bus's child */
+    } else if (entry == SHIM_IOGPU_ENTRY) {
+        /* The engine reads IOMatchCategory / vendor-id / MetalPluginName / … off the
+           GPU node's children; without one its GPU table stays empty. */
+        *iterator = ShimIoIterNew(1, SHIM_IOGPU_CHILD);
     } else {
-        *iterator = ShimIoIterNew(0, 0); /* GPU node and everything else: no children */
+        *iterator = ShimIoIterNew(0, 0); /* the accelerator child and everything else: no children */
     }
     return KERN_SUCCESS;
 }
@@ -929,14 +985,19 @@ __attribute__((visibility("default")))
 kern_return_t IORegistryEntryGetParentEntry(ShimIOObject entry, const char *plane, ShimIOObject *parent) {
     (void)plane;
     if (!parent) return KERN_FAILURE;
-    *parent = (entry == SHIM_IOGPU_ENTRY) ? SHIM_IOPARENT_ENTRY : 0;
+    if (entry == SHIM_IOGPU_ENTRY) *parent = SHIM_IOPARENT_ENTRY;
+    else if (entry == SHIM_IOGPU_CHILD) *parent = SHIM_IOGPU_ENTRY;
+    else *parent = 0;
     return KERN_SUCCESS;
 }
 
 __attribute__((visibility("default")))
 kern_return_t IORegistryEntryGetRegistryEntryID(ShimIOObject entry, uint64_t *entryID) {
     if (!entryID) return KERN_FAILURE;
-    *entryID = (entry == SHIM_IOGPU_ENTRY) ? (uint64_t)0x1001 : (uint64_t)entry;
+    /* Stable, non-zero, and distinct per node: the engine stores this in its table. */
+    if (entry == SHIM_IOGPU_ENTRY) *entryID = (uint64_t)0x1001;
+    else if (entry == SHIM_IOGPU_CHILD) *entryID = (uint64_t)0x1003;
+    else *entryID = (uint64_t)entry;
     return KERN_SUCCESS;
 }
 
@@ -955,6 +1016,7 @@ CFTypeRef IORegistryEntryCreateCFProperty(ShimIOObject entry, CFStringRef key, C
         SHIMLog(@"SHIM IOKit CreateCFProperty gpu node key=%@", key);
         return ShimIoGpuProp(key, alloc ? alloc : kCFAllocatorDefault);
     }
+    if (entry == SHIM_IOGPU_CHILD) return ShimIoChildProp(key, alloc ? alloc : kCFAllocatorDefault);
     if (entry == SHIM_IOPARENT_ENTRY) return NULL;
     static CFTypeRef (*real)(uint32_t, CFStringRef, CFAllocatorRef, uint32_t);
     if (!real) {
