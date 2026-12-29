@@ -1185,8 +1185,8 @@ def _rebuild_parser(argv):
     ap.add_argument("shim", help="shim library name, e.g. AppKit (rebuilds libShim_<shim>.dylib)")
     ap.add_argument("--ipa", required=True,
                     help="known-good signed IPA: rollback anchor, swap source and default gate reference")
-    ap.add_argument("--out", default="/data/machpad-work/rebuild",
-                    help="work/output directory (default: %(default)s)")
+    ap.add_argument("--out", default="rebuild-shim-out",
+                    help="work/output directory (default: %(default)s in the current directory)")
     ap.add_argument("--ref-dylib", help="gate reference dylib (default: libShim_<shim>.dylib inside --ipa)")
     ap.add_argument("--mac-app", help="run gap analysis from a macOS .app instead of scanning IPA bindings")
     ap.add_argument("--dry-run", action="store_true", help="print the steps only; change nothing, install nothing")
