@@ -819,11 +819,16 @@ static int ShimIoIsGpuClass(CFStringRef cls) {
         || CFStringCompare(cls, CFSTR("IOAccelerator"), 0) == kCFCompareEqualTo;
 }
 
-/* +1 CFString for a faked-GPU property, NULL for unknown keys. */
+/* +1 owned value for a faked-GPU property, NULL for unknown keys.
+   device_type is CFData (3 bytes "sgx"), not a CFString: the engine checks
+   CFGetTypeID(v) == CFDataGetTypeID() then reads CFDataGetBytePtr and compares
+   against "sgx" (strncasecmp). */
 static CFTypeRef ShimIoGpuProp(CFStringRef key, CFAllocatorRef alloc) {
     if (!key || CFGetTypeID(key) != CFStringGetTypeID()) return NULL;
-    if (CFStringCompare(key, CFSTR("device_type"), 0) == kCFCompareEqualTo)
-        return CFStringCreateWithCString(alloc, "sgx", kCFStringEncodingUTF8);
+    if (CFStringCompare(key, CFSTR("device_type"), 0) == kCFCompareEqualTo) {
+        static const UInt8 sgx[3] = { 's', 'g', 'x' };
+        return CFDataCreate(alloc, sgx, (CFIndex)sizeof(sgx));
+    }
     if (CFStringCompare(key, CFSTR("IOClass"), 0) == kCFCompareEqualTo ||
         CFStringCompare(key, CFSTR("IOObjectClass"), 0) == kCFCompareEqualTo)
         return CFStringCreateWithCString(alloc, "AGXAccelerator", kCFStringEncodingUTF8);
@@ -917,7 +922,7 @@ kern_return_t IORegistryEntryCreateCFProperties(ShimIOObject entry, CFMutableDic
     if (!d) { *properties = NULL; return KERN_FAILURE; }
     if (entry == SHIM_IOGPU_ENTRY) {
         static const struct { const char *k, *v; } props[] = {
-            {"device_type", "sgx"}, {"IOClass", "AGXAccelerator"}, {"IOObjectClass", "AGXAccelerator"},
+            {"IOClass", "AGXAccelerator"}, {"IOObjectClass", "AGXAccelerator"},
             {"model", "Apple M5"}, {"name", "AGXAccelerator"},
         };
         for (unsigned i = 0; i < sizeof(props) / sizeof(props[0]); i++) {
@@ -926,6 +931,15 @@ kern_return_t IORegistryEntryCreateCFProperties(ShimIOObject entry, CFMutableDic
             if (kk && vv) CFDictionarySetValue(d, kk, vv);
             if (kk) CFRelease(kk);
             if (vv) CFRelease(vv);
+        }
+        /* device_type is CFData, not a string pair: the engine CFDataGetTypeID-checks
+           it and CFDataGetBytePtr-compares against "sgx". Reuse ShimIoGpuProp so this
+           dictionary and the single-property accessors answer identically. */
+        CFTypeRef dt = ShimIoGpuProp(CFSTR("device_type"), alloc);
+        if (dt) {
+            CFStringRef kk = CFStringCreateWithCString(alloc, "device_type", kCFStringEncodingUTF8);
+            if (kk) { CFDictionarySetValue(d, kk, dt); CFRelease(kk); }
+            CFRelease(dt);
         }
         SHIMLog(@"SHIM IOKit CreateCFProperties gpu node -> 5 props");
     } else if (entry == SHIM_IOGPU_CHILD) {
