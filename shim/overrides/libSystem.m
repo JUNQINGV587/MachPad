@@ -477,6 +477,213 @@ static int ShimUProjectPath(char *buf, size_t size) {
     return 1;
 }
 
+// MARK: UE packaged layout redirect. A cooked UE build reaches its engine and project trees
+// through "../../../" walks (relative to its working directory, which the bundle-path hooks
+// place at <bundle>/<macRoot>) and through absolute paths carrying the same "/../../../"
+// tail. In the converted package those trees live under <bundle>/<macRoot>/Contents/UE
+// (Engine/ and <Project>/), so rewrite the walks to that root:
+//   ../../../<parentOfBundle>...  -> <ueRoot>/<project>...   (Saved/ goes to the container)
+// It only fires when <ueRoot> really exists as a directory (every other app is untouched)
+// and only for paths the real file system does not have -- anything that resolves passes
+// through. The project name is the basename of the most recent synthetic *.uproject request
+// (captured in Redirect below); before one arrives it is the first non-Engine subdirectory
+// of ueRoot. The package is read-only, so <ueRoot>/<project>/Saved... is moved to
+// <home>/Library/Application Support/shim_ue/<project>/Saved... with the directory created.
+// Like the rest of the redirect chain: pure C + RealLibc + write(2), never Foundation/NSLog,
+// and diagnostics only while <home>/Documents/shim_debug.txt exists.
+
+static char gUELayoutRoot[PATH_MAX];        // <bundle>/<macRoot>/Contents/UE; empty = disabled
+static char gUELayoutParent[NAME_MAX + 1];  // real bundle's parent directory name (per-install)
+static char gUEProjectName[NAME_MAX + 1];   // captured from the latest synthetic .uproject request
+static char gUEProjectFound[NAME_MAX + 1];  // fallback: first non-Engine subdirectory of ueRoot
+static pthread_mutex_t gUEProjectLock = PTHREAD_MUTEX_INITIALIZER;
+static int gUEProjectScanned;
+
+static int ShimUEDebugOn(void) {
+    static int state = -1;
+    if (state >= 0) return state;
+    int (*realAccess)(const char *, int) = RealLibc("access");
+    char path[PATH_MAX];
+    if (!realAccess || snprintf(path, sizeof path, "%s/Documents/shim_debug.txt", ShimHome()) >= (int)sizeof path) {
+        state = 0;
+        return 0;
+    }
+    state = realAccess(path, F_OK) == 0;
+    return state;
+}
+
+// write(2) diagnostics, gated on <home>/Documents/shim_debug.txt existing (dyld-init safe).
+__attribute__((format(printf, 1, 2)))
+static void ShimUELog(const char *fmt, ...) {
+    if (!ShimUEDebugOn()) return;
+    char line[2304];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        if (n > (int)sizeof line) n = (int)sizeof line;
+        write(2, line, (size_t)n);
+    }
+}
+
+// One-time detection: ueRoot must be a real directory; the bundle's parent directory name is
+// read at runtime (it changes per install -- never bake it in).
+static int ShimUELayoutReady(void) {
+    static dispatch_once_t once;
+    static int ready;
+    dispatch_once(&once, ^{
+        ShimConfigLoad();
+        const char *macRoot = gShimCfg.macRoot;
+        if (!macRoot || !*macRoot) return;
+        char exe[PATH_MAX];
+        uint32_t n = sizeof exe;
+        int (*realNSGEP)(char *, uint32_t *) = RealLibc("_NSGetExecutablePath");
+        if (!realNSGEP || realNSGEP(exe, &n) != 0) return;
+        char bundle[PATH_MAX];
+        strlcpy(bundle, exe, sizeof bundle);
+        char *slash = strrchr(bundle, '/');
+        if (!slash) return;
+        if (slash == bundle) bundle[1] = '\0'; else *slash = '\0';   // dirname(exe): the .app directory
+        char root[PATH_MAX];
+        if (snprintf(root, sizeof root, "%s/%s/Contents/UE", bundle, macRoot) >= (int)sizeof root) return;
+        int (*realStat)(const char *, struct stat *) = RealLibc("stat");
+        struct stat st;
+        if (!realStat || realStat(root, &st) != 0 || !S_ISDIR(st.st_mode)) return;
+        char parent[PATH_MAX];
+        strlcpy(parent, bundle, sizeof parent);
+        slash = strrchr(parent, '/');
+        if (!slash || slash == parent) return;                       // .app at the filesystem root
+        *slash = '\0';                                               // dirname(bundle): its parent
+        slash = strrchr(parent, '/');
+        strlcpy(gUELayoutParent, slash ? slash + 1 : parent, sizeof gUELayoutParent);
+        strlcpy(gUELayoutRoot, root, sizeof gUELayoutRoot);
+        ready = 1;
+        ShimUELog("SHIM UE layout root %s (bundle parent %s)\n", gUELayoutRoot, gUELayoutParent);
+    });
+    return ready;
+}
+
+// Project directory name: the captured *.uproject basename wins; otherwise the first
+// non-Engine subdirectory of ueRoot, scanned once with the real opendir. Returns 1 on success.
+static int ShimUEProjectName(char *out, size_t size) {
+    pthread_mutex_lock(&gUEProjectLock);
+    if (!gUEProjectName[0] && !gUEProjectScanned) {
+        gUEProjectScanned = 1;
+        DIR *(*realOpendir)(const char *) = RealLibc("opendir");
+        struct dirent *(*realReaddir)(DIR *) = RealLibc("readdir");
+        void (*realClosedir)(DIR *) = RealLibc("closedir");
+        int (*realStat)(const char *, struct stat *) = RealLibc("stat");
+        if (realOpendir && realReaddir && realClosedir && realStat) {
+            DIR *d = realOpendir(gUELayoutRoot);
+            struct dirent *e;
+            char probe[PATH_MAX];
+            struct stat st;
+            while (d && (e = realReaddir(d)) != NULL) {
+                if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, "Engine")) continue;
+                if (snprintf(probe, sizeof probe, "%s/%s", gUELayoutRoot, e->d_name) >= (int)sizeof probe) continue;
+                if (realStat(probe, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+                strlcpy(gUEProjectFound, e->d_name, sizeof gUEProjectFound);
+                break;
+            }
+            if (d) realClosedir(d);
+        }
+    }
+    const char *src = gUEProjectName[0] ? gUEProjectName : gUEProjectFound;
+    int ok = *src != '\0';
+    if (ok) strlcpy(out, src, size);
+    pthread_mutex_unlock(&gUEProjectLock);
+    return ok;
+}
+
+// Capture the project name from a synthetic *.uproject request (basename without the
+// extension); the layout redirect above prefers it over the directory scan.
+static void ShimUEProjectCapture(const char *request) {
+    const char *base = strrchr(request, '/');
+    base = base ? base + 1 : request;
+    size_t n = strlen(base);
+    const size_t ext = sizeof ".uproject" - 1;
+    if (n <= ext || strcasecmp(base + n - ext, ".uproject") != 0) return;
+    size_t len = n - ext;
+    if (len > NAME_MAX) len = NAME_MAX;
+    pthread_mutex_lock(&gUEProjectLock);
+    memcpy(gUEProjectName, base, len);
+    gUEProjectName[len] = '\0';
+    pthread_mutex_unlock(&gUEProjectLock);
+}
+
+// Match a UE marker at the start of path (relative form) or after a "/" inside an absolute
+// path (interior "/../../../..." form). On a match *rest points just past the marker -- ""
+// when the marker ends the path. Component boundaries are respected on both sides.
+static int ShimUEMatch(const char *path, const char *marker, const char **rest) {
+    size_t ml = strlen(marker);
+    size_t plen = strlen(path);
+    if (plen >= ml && !strncmp(path, marker, ml) && (plen == ml || path[ml] == '/')) {
+        *rest = path + ml;
+        return 1;
+    }
+    const char *hit = path;
+    while ((hit = strstr(hit, marker)) != NULL) {
+        if (hit > path && hit[-1] == '/' && (hit[ml] == '\0' || hit[ml] == '/')) {
+            *rest = hit + ml;
+            return 1;
+        }
+        hit++;
+    }
+    return 0;
+}
+
+static const char *ShimUERedirect(const char *path, char *buf, size_t size) {
+    if (!path || !*path || !ShimUELayoutReady()) return path;
+    const char *rest = NULL;
+    char target[PATH_MAX];
+    char proj[NAME_MAX + 1];
+    int isProject = 0;
+    if (ShimUEMatch(path, "../../../Engine", &rest)) {
+        if (snprintf(target, sizeof target, "%s/Engine%s", gUELayoutRoot, rest) >= (int)sizeof target) return path;
+    } else {
+        char marker[PATH_MAX];
+        snprintf(marker, sizeof marker, "../../../%s", gUELayoutParent);
+        if (!ShimUEMatch(path, marker, &rest)) return path;
+        if (!ShimUEProjectName(proj, sizeof proj)) return path;
+        if (snprintf(target, sizeof target, "%s/%s%s", gUELayoutRoot, proj, rest) >= (int)sizeof target) return path;
+        isProject = 1;
+    }
+    // Only rewrite what the real file system does not have; anything that resolves stays put.
+    int (*realAccess)(const char *, int) = RealLibc("access");
+    if (!realAccess || realAccess(path, F_OK) == 0) return path;
+    // Saved/ under the project tree is what the engine writes to and the package is read-only:
+    // move it into the container and create the directory the engine will use.
+    if (isProject) {
+        char savedAt[PATH_MAX];
+        if (snprintf(savedAt, sizeof savedAt, "%s/%s/Saved", gUELayoutRoot, proj) < (int)sizeof savedAt) {
+            size_t spl = strlen(savedAt);
+            if (!strncmp(target, savedAt, spl) && (target[spl] == '\0' || target[spl] == '/')) {
+                char home[PATH_MAX];
+                int hn = snprintf(home, sizeof home, "%s/Library/Application Support/shim_ue/%s%s",
+                                  ShimHome(), proj, target + spl);
+                if (hn > 0 && (size_t)hn < sizeof home) {
+                    char dir[PATH_MAX];
+                    strlcpy(dir, home, sizeof dir);
+                    size_t dl = strlen(dir);
+                    if (dl > 1 && dir[dl - 1] == '/') dir[--dl] = '\0';   // the path names a directory
+                    else {
+                        char *dslash = strrchr(dir, '/');
+                        if (dslash && dslash != dir) *dslash = '\0';      // file: create its parent
+                    }
+                    if (dir[0]) ShimMigrateMkdirp(dir);
+                    snprintf(buf, size, "%s", home);
+                    ShimUELog("SHIM UE redirect %s -> %s\n", path, buf);
+                    return buf;
+                }
+            }
+        }
+    }
+    snprintf(buf, size, "%s", target);
+    ShimUELog("SHIM UE redirect %s -> %s\n", path, buf);
+    return buf;
+}
+
 // MARK: Path redirects (Info.plist SHIMPathRedirects: {"/Resources/Packages": "Documents/packages"})
 // Big game data lives in the app's Documents (pushed once, survives reinstalls) instead of
 // the bundle. Any path containing a key (case-insensitive) is rewritten from that point to
@@ -494,8 +701,10 @@ static const char *Redirect(const char *path, char *buf, size_t size) {
     if (f == p && p == tmp) { strlcpy(buf, tmp, size); f = buf; }
     // Last link of the chain: a UE descriptor that is still missing after every redirect is
     // served from the synthetic container copy (see above). ShimUProjectMissing reads f
-    // before anything writes buf, so f aliasing buf here is safe.
+    // before anything writes buf, so f aliasing buf here is safe. The request's basename
+    // doubles as the UE project name for the layout redirect (captured before buf is reused).
     if (!ShimUProjectMissing(f)) return f;
+    ShimUEProjectCapture(f);
     return ShimUProjectPath(buf, size) ? buf : f;
 }
 // Info.plist SHIMAppParentRedirect = "Documents/<game>": games that keep data next to their .app
@@ -536,6 +745,8 @@ static const char *AppParentRedirect(const char *path, char *buf, size_t size) {
 }
 
 static const char *RedirectOnly(const char *path, char *buf, size_t size) {
+    const char *u = ShimUERedirect(path, buf, size);
+    if (u != path) return u;
     const char *a = AppParentRedirect(path, buf, size);
     if (a != path) return a;
     ShimConfigLoad();
