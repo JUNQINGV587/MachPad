@@ -440,6 +440,38 @@ __attribute__((constructor)) static void ShimRunLoopModesInit(void) {
     gRunModeIMP = method_setImplementation(class_getInstanceMethod(NSRunLoop.class, @selector(runMode:beforeDate:)), (IMP)ShimRunMode);
 }
 
+// MARK: Case-sensitivity probe. Mac engines ask the volume whether the filesystem is
+// case-sensitive via -[NSURL getResourceValue:forKey:error:] / -[NSURL resourceValuesForKeys:error:]
+// with NSURLVolumeSupportsCaseSensitiveNamesKey, and refuse to run on a case-sensitive volume;
+// the iPad app container's APFS is case-sensitive, so the engine aborts with a "case-sensitive
+// file systems" alert. The shim already presents a case-insensitive view of the bundle, so
+// report NO (case-insensitive) for that key and pass every other key through to the original
+// implementation. method_setImplementation keeps the original IMP (no recursion).
+static IMP gGetResourceValue, gResourceValuesForKeys;
+static BOOL ShimGetResourceValue(id self, SEL _cmd, id __autoreleasing *value, NSURLResourceKey key, NSError **error) {
+    if (key == NSURLVolumeSupportsCaseSensitiveNamesKey) {
+        if (value) *value = @NO;
+        return YES;
+    }
+    return ((BOOL (*)(id, SEL, id __autoreleasing *, id, id *))gGetResourceValue)(self, _cmd, value, key, error);
+}
+static NSDictionary *ShimResourceValuesForKeys(id self, SEL _cmd, NSArray<NSURLResourceKey> *keys, NSError **error) {
+    NSDictionary *values = ((NSDictionary *(*)(id, SEL, id, id *))gResourceValuesForKeys)(self, _cmd, keys, error);
+    if (!values || ![keys containsObject:NSURLVolumeSupportsCaseSensitiveNamesKey]) return values;
+    NSMutableDictionary *fixed = [values mutableCopy];
+    fixed[NSURLVolumeSupportsCaseSensitiveNamesKey] = @NO;  // report case-insensitive, keep the rest
+    return fixed;
+}
+__attribute__((constructor)) static void ShimCaseSensitivityInit(void) {
+    Method m = class_getInstanceMethod(NSURL.class, @selector(getResourceValue:forKey:error:));
+    if (m) gGetResourceValue = method_setImplementation(m, (IMP)ShimGetResourceValue);
+    // resourceValuesForKeys:error: may be absent on some runtimes; skip rather than add it.
+    Method mv = class_getInstanceMethod(NSURL.class, @selector(resourceValuesForKeys:error:));
+    if (mv) gResourceValuesForKeys = method_setImplementation(mv, (IMP)ShimResourceValuesForKeys);
+    SHIMLog(@"SHIM volume case-sensitivity -> case-insensitive (getResourceValue %p, resourceValuesForKeys %p)",
+           (void *)gGetResourceValue, (void *)gResourceValuesForKeys);
+}
+
 // MARK: method tracing (Info.plist SHIMTrace: ["Class.selector", ...]): logs the first 20 calls of
 // each listed method, then calls the original. For void methods with up to 4 pointer-sized args.
 static NSMutableDictionary<NSString *, NSValue *> *gTraced;
