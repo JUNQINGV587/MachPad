@@ -363,6 +363,15 @@ static __attribute__((ns_returns_retained)) id ShimBufBytes(id self, SEL _cmd, c
 static __attribute__((ns_returns_retained)) id ShimBufNoCopy(id self, SEL _cmd, void *p, NSUInteger len, NSUInteger opts, id dealloc) {
     return ((id (*)(id, SEL, void *, NSUInteger, NSUInteger, id))gBufNoCopy)(self, _cmd, p, len, ShimFixOptions(opts, "newBufferWithBytesNoCopy"), dealloc);
 }
+// -[MTLBuffer didModifyRange:] is macOS-only (the iOS SDK headers do not declare it): Mac engine
+// code paths call it to flush managed-buffer writes, but on iOS Apple's IOGPUMetalBuffer aborts
+// with "didModifyRange: is not supported on this platform." Managed storage has already been
+// rewritten to Shared (immediately GPU-visible), so swallowing the call is safe. The selector is
+// not in the iOS headers, so it is resolved with NSSelectorFromString and the IMP cast below.
+static void ShimDidModifyRange(id self, SEL _cmd, NSRange range) {
+    // no-op: shared buffers need no explicit flush.
+}
+static IMP gDidModifyRange;  // original IMP, kept for reference; the no-op never calls it
 static void ShimTexSetMode(id self, SEL _cmd, NSUInteger mode) {
     if (mode == 1) { ShimFixOptions(kManagedOption, "texture storageMode"); mode = MTLStorageModeShared; }
     ((void (*)(id, SEL, NSUInteger))gTexSetMode)(self, _cmd, mode);
@@ -407,6 +416,21 @@ __attribute__((constructor)) static void ShimAbsorbInit(void) {
     gBufLen = Swap(dc, @selector(newBufferWithLength:options:), (IMP)ShimBufLen);
     gBufBytes = Swap(dc, @selector(newBufferWithBytes:length:options:), (IMP)ShimBufBytes);
     gBufNoCopy = Swap(dc, @selector(newBufferWithBytesNoCopy:length:options:deallocator:), (IMP)ShimBufNoCopy);
+    // didModifyRange: is macOS-only and asserts on iOS; probe a real buffer for its concrete
+    // class and swap the method to a no-op (logged once; a missing method is not fatal).
+    id<MTLBuffer> bufProbe = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
+    if (bufProbe) {
+        Class bc = object_getClass(bufProbe);
+        Method dm = class_getInstanceMethod(bc, NSSelectorFromString(@"didModifyRange:"));
+        if (dm) {
+            gDidModifyRange = method_setImplementation(dm, (IMP)ShimDidModifyRange);
+            SHIMLog(@"SHIM Metal didModifyRange -> noop (class %@)", bc);
+        } else {
+            SHIMLog(@"SHIM Metal didModifyRange: not found on %@, nothing to noop", bc);
+        }
+    } else {
+        SHIMLog(@"SHIM Metal didModifyRange: probe buffer unavailable, skipped");
+    }
     gTexSetMode = Swap(MTLTextureDescriptor.class, @selector(setStorageMode:), (IMP)ShimTexSetMode);
     gTexSetOpts = Swap(MTLTextureDescriptor.class, @selector(setResourceOptions:), (IMP)ShimTexSetOpts);
     gHeapSetMode = Swap(MTLHeapDescriptor.class, @selector(setStorageMode:), (IMP)ShimHeapSetMode);
