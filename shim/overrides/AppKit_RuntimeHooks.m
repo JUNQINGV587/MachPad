@@ -127,6 +127,20 @@ static NSURL *ShimURLForResource(NSBundle *self, SEL _cmd, NSString *name, NSStr
     return p ? [NSURL fileURLWithPath:p] : nil;
 }
 
+// MARK: NSProcessInfo arguments: the engine locates the executable/project from argv[0], and the
+// real iOS argv[0] has no Contents/MacOS layout. Report the same Mac fake path as
+// -[NSBundle executablePath] (<gMacRoot>/Contents/MacOS/<exe name>) for index 0 and keep the rest
+// of the array untouched. Returns a NEW array; the original arguments object is never mutated.
+static IMP gProcessInfoArguments;
+static NSArray<NSString *> *ShimArguments(id self, SEL _cmd) {
+    NSArray<NSString *> *args = ((NSArray *(*)(id, SEL))gProcessInfoArguments)(self, _cmd);
+    if (!gMacRoot || args.count < 1) return args;
+    NSString *exeName = args[0].length ? args[0].lastPathComponent : NSProcessInfo.processInfo.processName;
+    NSMutableArray<NSString *> *out = [args mutableCopy];
+    out[0] = [gMacRoot stringByAppendingFormat:@"/Contents/MacOS/%@", exeName];
+    return out;
+}
+
 __attribute__((constructor)) static void ShimRuntimeInit(void) {
     _dyld_register_func_for_add_image(ImageAdded);
     NSBundle *main = NSBundle.mainBundle;
@@ -147,6 +161,8 @@ __attribute__((constructor)) static void ShimRuntimeInit(void) {
         gBuiltInPlugInsPath = ShimInstallBundlePathMethod(@selector(builtInPlugInsPath), (IMP)ShimBuiltInPlugInsPath);
         gSharedFrameworksPath = ShimInstallBundlePathMethod(@selector(sharedFrameworksPath), (IMP)ShimSharedFrameworksPath);
         gSharedSupportPath = ShimInstallBundlePathMethod(@selector(sharedSupportPath), (IMP)ShimSharedSupportPath);
+        // argv[0] must report the Mac-layout executable path like -[NSBundle executablePath] does.
+        gProcessInfoArguments = method_setImplementation(class_getInstanceMethod(NSProcessInfo.class, @selector(arguments)), (IMP)ShimArguments);
         SHIMLog(@"SHIM bundle path -> %@", gMacRoot);
         // Diagnostic: games often dlopen their own libraries and hide the loader error.
         NSString *fw = [gMacRoot stringByAppendingPathComponent:@"Contents/Frameworks"];
