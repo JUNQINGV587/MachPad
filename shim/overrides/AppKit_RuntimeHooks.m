@@ -2,8 +2,11 @@
 // - Bundle path: Info.plist SHIMMacRoot = "Mac" means the Mac app tree lives in
 //   <app>/Mac/Contents; -[NSBundle bundlePath]/executablePath/resourcePath on the main bundle
 //   report <app>/Mac, <app>/Mac/Contents/MacOS/<exe> and <app>/Mac/Contents/Resources as on macOS.
+//   Small packages omit Mac/Contents/Resources; once the first-launch migration has copied the
+//   tree to ~/Documents/Resources, resource lookups fall back to that copy.
 // - Mono: iOS forbids JIT, so the moment libmonobdwgc loads we switch it to
 //   interpreter-only (MONO_AOT_MODE_INTERP_ONLY). Override with SHIM_MONO_AOT_MODE.
+#import "shimlog.h"
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <stdatomic.h>
@@ -21,15 +24,30 @@ static void ImageAdded(const struct mach_header *mh, intptr_t slide) {
     void (*setMode)(int) = h ? dlsym(h, "mono_jit_set_aot_mode") : NULL;
     const char *env = getenv("SHIM_MONO_AOT_MODE");
     int mode = env ? atoi(env) : MONO_AOT_MODE_INTERP_ONLY;
-    NSLog(@"SHIM mono loaded (%s), aot mode -> %d (%s)", info.dli_fname, mode, setMode ? "set" : "NOT FOUND");
+    SHIMLog(@"SHIM mono loaded (%s), aot mode -> %d (%s)", info.dli_fname, mode, setMode ? "set" : "NOT FOUND");
     if (setMode) setMode(mode);
 }
 
 static NSString *gMacRoot;
 static IMP gBundlePath, gExecutablePath, gResourcePath;
 
+// Small IPA packages deliberately omit Mac/Contents/Resources; the first launch migrates the
+// tree into the app container at ~/Documents/Resources. The libSystem shim's stat interception
+// makes the Mac path look present even when it is not, so check the migrated copy FIRST, then
+// the Mac tree's Resources; the Mac path stays the fallback return value.
+static NSString *ShimResourcesDirectory(void) {
+    if (!gMacRoot) return nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    BOOL isDir = NO;
+    NSString *migrated = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Resources"];
+    if ([fm fileExistsAtPath:migrated isDirectory:&isDir] && isDir) return migrated;
+    NSString *mac = [gMacRoot stringByAppendingPathComponent:@"Contents/Resources"];
+    if ([fm fileExistsAtPath:mac isDirectory:&isDir] && isDir) return mac;
+    return mac;
+}
+
 static NSString *ShimResourcePath(NSBundle *self, SEL _cmd) {
-    return self == NSBundle.mainBundle && gMacRoot ? [gMacRoot stringByAppendingPathComponent:@"Contents/Resources"]
+    return self == NSBundle.mainBundle && gMacRoot ? ShimResourcesDirectory()
                                                    : ((NSString *(*)(id, SEL))gResourcePath)(self, _cmd);
 }
 
@@ -58,12 +76,16 @@ static NSURL *ShimExecutableURL(NSBundle *self, SEL _cmd) {
                                                    : ((NSURL *(*)(id, SEL))gExecutableURL)(self, _cmd);
 }
 
-// Main-bundle resource lookups fall back to the Mac tree's Contents/Resources.
+// Main-bundle resource lookups fall back to the Mac tree's Contents/Resources, then to the
+// migrated copy in ~/Documents/Resources (small IPA packages).
 static IMP gPathForResource, gURLForResource;
 static NSString *ShimMacResource(NSString *name, NSString *ext) {
     NSString *file = ext.length ? [name stringByAppendingPathExtension:ext] : name;
+    NSFileManager *fm = NSFileManager.defaultManager;
     NSString *p = [gMacRoot stringByAppendingFormat:@"/Contents/Resources/%@", file];
-    return [NSFileManager.defaultManager fileExistsAtPath:p] ? p : nil;
+    if ([fm fileExistsAtPath:p]) return p;
+    p = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Resources"] stringByAppendingPathComponent:file];
+    return [fm fileExistsAtPath:p] ? p : nil;
 }
 static NSString *ShimPathForResource(NSBundle *self, SEL _cmd, NSString *name, NSString *ext) {
     NSString *r = ((NSString *(*)(id, SEL, id, id))gPathForResource)(self, _cmd, name, ext);
@@ -93,13 +115,13 @@ __attribute__((constructor)) static void ShimRuntimeInit(void) {
         gExecutableURL = method_setImplementation(class_getInstanceMethod(NSBundle.class, @selector(executableURL)), (IMP)ShimExecutableURL);
         gPathForResource = method_setImplementation(class_getInstanceMethod(NSBundle.class, @selector(pathForResource:ofType:)), (IMP)ShimPathForResource);
         gURLForResource = method_setImplementation(class_getInstanceMethod(NSBundle.class, @selector(URLForResource:withExtension:)), (IMP)ShimURLForResource);
-        NSLog(@"SHIM bundle path -> %@", gMacRoot);
+        SHIMLog(@"SHIM bundle path -> %@", gMacRoot);
         // Diagnostic: games often dlopen their own libraries and hide the loader error.
         NSString *fw = [gMacRoot stringByAppendingPathComponent:@"Contents/Frameworks"];
         for (NSString *f in [NSFileManager.defaultManager contentsOfDirectoryAtPath:fw error:nil]) {
             if (![f.pathExtension isEqualToString:@"dylib"]) continue;
             void *h = dlopen([fw stringByAppendingPathComponent:f].fileSystemRepresentation, RTLD_LAZY);
-            NSLog(@"SHIM preload %@: %s", f, h ? "ok" : dlerror());
+            SHIMLog(@"SHIM preload %@: %s", f, h ? "ok" : dlerror());
         }
     }
 }
@@ -110,7 +132,7 @@ __attribute__((constructor)) static void ShimRuntimeInit(void) {
 @interface ShimBlockProtocol : NSURLProtocol
 @end
 @implementation ShimBlockProtocol
-+ (BOOL)canInitWithRequest:(NSURLRequest *)r { NSLog(@"SHIM blocked %@", r.URL.host); return YES; }
++ (BOOL)canInitWithRequest:(NSURLRequest *)r { SHIMLog(@"SHIM blocked %@", r.URL.host); return YES; }
 + (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)r { return r; }
 - (void)startLoading {
     [self.client URLProtocol:self didFailWithError:[NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorNotConnectedToInternet userInfo:nil]];
@@ -129,7 +151,7 @@ __attribute__((constructor)) static void ShimNetworkInit(void) {
     [NSURLProtocol registerClass:ShimBlockProtocol.class];
     Method m = class_getInstanceMethod(NSURLSessionConfiguration.class, @selector(protocolClasses));
     gProtocolClasses = method_setImplementation(m, (IMP)ShimProtocolClasses);
-    NSLog(@"SHIM network blocked");
+    SHIMLog(@"SHIM network blocked");
 }
 
 // MARK: Mac-only methods on real iOS objects (e.g. -[MTLDevice setShouldMaximizeConcurrentCompilation:])
@@ -148,7 +170,7 @@ __attribute__((constructor)) static void ShimNetworkInit(void) {
     @synchronized (ShimSink.class) {
         if (!seen) seen = [NSMutableSet new];
         NSString *name = NSStringFromSelector(inv.selector);
-        if (![seen containsObject:name]) { [seen addObject:name]; NSLog(@"SHIM absorbed Mac-only -%@", name); }
+        if (![seen containsObject:name]) { [seen addObject:name]; SHIMLog(@"SHIM absorbed Mac-only -%@", name); }
     }
     uint64_t zero = 0;
     [inv setReturnValue:&zero];
@@ -165,28 +187,33 @@ static void ShimAbsorbMissing(Class c) {
     if (c) class_addMethod(c, @selector(forwardingTargetForSelector:), (IMP)ShimForwardToSink, "@@::");
 }
 
-// MARK: Metal default library lives in the Mac tree (Mac/Contents/Resources/default.metallib)
+// MARK: Metal default library lives in the Mac tree (Mac/Contents/Resources/default.metallib),
+// falling back to the migrated ~/Documents/Resources copy for small packages.
 
-static id<MTLLibrary> ShimMacDefaultLibrary(id<MTLDevice> device) {
-    NSString *path = [gMacRoot stringByAppendingPathComponent:@"Contents/Resources/default.metallib"];
+static __attribute__((ns_returns_retained)) id<MTLLibrary> ShimMacDefaultLibrary(id<MTLDevice> device) {
+    NSString *path = [ShimResourcesDirectory() stringByAppendingPathComponent:@"default.metallib"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
+        // Not in the resource directory: keep the old behavior and try the Mac tree path anyway.
+        path = [gMacRoot stringByAppendingPathComponent:@"Contents/Resources/default.metallib"];
+    }
     NSError *err = nil;
     id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:path] error:&err];
-    NSLog(@"SHIM Metal default library %@ -> %@ %@", path.lastPathComponent, lib ? @"loaded" : @"FAILED", err ?: @"");
+    SHIMLog(@"SHIM Metal default library %@ -> %@ %@", path.lastPathComponent, lib ? @"loaded" : @"FAILED", err ?: @"");
     return lib;
 }
-static id ShimNewDefaultLibrary(id self, SEL _cmd) { return ShimMacDefaultLibrary(self); }
-static id ShimNewDefaultLibraryWithBundle(id self, SEL _cmd, NSBundle *bundle, NSError **error) { return ShimMacDefaultLibrary(self); }
+static __attribute__((ns_returns_retained)) id ShimNewDefaultLibrary(id self, SEL _cmd) { return ShimMacDefaultLibrary(self); }
+static __attribute__((ns_returns_retained)) id ShimNewDefaultLibraryWithBundle(id self, SEL _cmd, NSBundle *bundle, NSError **error) { return ShimMacDefaultLibrary(self); }
 
 static IMP gNewFunction;
-static id ShimNewFunctionWithName(id self, SEL _cmd, NSString *name) {
+static __attribute__((ns_returns_retained)) id ShimNewFunctionWithName(id self, SEL _cmd, NSString *name) {
     id f = ((id (*)(id, SEL, id))gNewFunction)(self, _cmd, name);
-    if (!f) NSLog(@"SHIM Metal function not found: %@ in %@", name, [self label] ?: self);
+    if (!f) SHIMLog(@"SHIM Metal function not found: %@ in %@", name, [self label] ?: self);
     return f;
 }
 
 // Log Metal shader-library and function creation failures (Mac-built shaders on iOS).
 static IMP gLibData, gLibURL, gFnConst, gFnDesc;
-static id ShimLibData(id self, SEL _cmd, dispatch_data_t data, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimLibData(id self, SEL _cmd, dispatch_data_t data, NSError **error) {
     NSError *e = nil;
     id lib = ((id (*)(id, SEL, id, NSError **))gLibData)(self, _cmd, data, &e);
     // Older Mac metallibs (format v4, e.g. No Man's Sky) are refused on iOS while newer ones load.
@@ -199,41 +226,41 @@ static id ShimLibData(id self, SEL _cmd, dispatch_data_t data, NSError **error) 
         NSError *e2 = nil;
         lib = ((id (*)(id, SEL, id, NSError **))gLibData)(self, _cmd, d, &e2);
         static int retried;
-        if (!retried++) NSLog(@"SHIM Metal Mac metallib retried as iOS -> %@ %@", lib ? @"ok" : @"FAILED", e2 ?: @"");
+        if (!retried++) SHIMLog(@"SHIM Metal Mac metallib retried as iOS -> %@ %@", lib ? @"ok" : @"FAILED", e2 ?: @"");
         if (lib) e = nil;
     }
     static int ok;
     static int failed;
     if (!lib) {
-        NSLog(@"SHIM Metal newLibraryWithData (%zu bytes) FAILED: %@", dispatch_data_get_size(data), e);
+        SHIMLog(@"SHIM Metal newLibraryWithData (%zu bytes) FAILED: %@", dispatch_data_get_size(data), e);
         if (failed++ < 3) {  // keep a few for inspection: Documents/shimdump/lib<N>.bin
             NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/shimdump"];
             [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
             [(NSData *)data writeToFile:[dir stringByAppendingFormat:@"/lib%d.bin", failed] atomically:NO];
         }
     }
-    else if (!ok++) NSLog(@"SHIM Metal newLibraryWithData ok (first), functions: %@", [[lib functionNames] subarrayWithRange:NSMakeRange(0, MIN(3, [lib functionNames].count))]);
+    else if (!ok++) SHIMLog(@"SHIM Metal newLibraryWithData ok (first), functions: %@", [[lib functionNames] subarrayWithRange:NSMakeRange(0, MIN(3, [lib functionNames].count))]);
     if (error) *error = e;
     return lib;
 }
-static id ShimLibURL(id self, SEL _cmd, NSURL *url, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimLibURL(id self, SEL _cmd, NSURL *url, NSError **error) {
     NSError *e = nil;
     id lib = ((id (*)(id, SEL, id, NSError **))gLibURL)(self, _cmd, url, &e);
-    NSLog(@"SHIM Metal newLibraryWithURL %@ -> %@ %@", url.lastPathComponent, lib ? @"ok" : @"FAILED", e ?: @"");
+    SHIMLog(@"SHIM Metal newLibraryWithURL %@ -> %@ %@", url.lastPathComponent, lib ? @"ok" : @"FAILED", e ?: @"");
     if (error) *error = e;
     return lib;
 }
-static id ShimFnConst(id self, SEL _cmd, NSString *name, id values, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimFnConst(id self, SEL _cmd, NSString *name, id values, NSError **error) {
     NSError *e = nil;
     id f = ((id (*)(id, SEL, id, id, NSError **))gFnConst)(self, _cmd, name, values, &e);
-    if (!f) NSLog(@"SHIM Metal newFunctionWithName:%@ constantValues FAILED: %@", name, e);
+    if (!f) SHIMLog(@"SHIM Metal newFunctionWithName:%@ constantValues FAILED: %@", name, e);
     if (error) *error = e;
     return f;
 }
-static id ShimFnDesc(id self, SEL _cmd, id desc, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimFnDesc(id self, SEL _cmd, id desc, NSError **error) {
     NSError *e = nil;
     id f = ((id (*)(id, SEL, id, NSError **))gFnDesc)(self, _cmd, desc, &e);
-    if (!f) NSLog(@"SHIM Metal newFunctionWithDescriptor:%@ FAILED: %@", [desc name], e);
+    if (!f) SHIMLog(@"SHIM Metal newFunctionWithDescriptor:%@ FAILED: %@", [desc name], e);
     if (error) *error = e;
     return f;
 }
@@ -247,24 +274,24 @@ static BOOL ShimSupportsFamily(id self, SEL _cmd, MTLGPUFamily family) {
 }
 
 static IMP gLibFile, gLibSource, gC4Lib;
-static id ShimLibFile(id self, SEL _cmd, NSString *path, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimLibFile(id self, SEL _cmd, NSString *path, NSError **error) {
     NSError *e = nil;
     id lib = ((id (*)(id, SEL, id, NSError **))gLibFile)(self, _cmd, path, &e);
-    NSLog(@"SHIM Metal newLibraryWithFile %@ -> %@ %@", path, lib ? @"ok" : @"FAILED", e ?: @"");
+    SHIMLog(@"SHIM Metal newLibraryWithFile %@ -> %@ %@", path, lib ? @"ok" : @"FAILED", e ?: @"");
     if (error) *error = e;
     return lib;
 }
-static id ShimLibSource(id self, SEL _cmd, NSString *src, id opts, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimLibSource(id self, SEL _cmd, NSString *src, id opts, NSError **error) {
     NSError *e = nil;
     id lib = ((id (*)(id, SEL, id, id, NSError **))gLibSource)(self, _cmd, src, opts, &e);
-    NSLog(@"SHIM Metal newLibraryWithSource (%lu chars) -> %@ %@", (unsigned long)src.length, lib ? @"ok" : @"FAILED", e ?: @"");
+    SHIMLog(@"SHIM Metal newLibraryWithSource (%lu chars) -> %@ %@", (unsigned long)src.length, lib ? @"ok" : @"FAILED", e ?: @"");
     if (error) *error = e;
     return lib;
 }
-static id ShimC4Lib(id self, SEL _cmd, id desc, NSError **error) {
+static __attribute__((ns_returns_retained)) id ShimC4Lib(id self, SEL _cmd, id desc, NSError **error) {
     NSError *e = nil;
     id lib = ((id (*)(id, SEL, id, NSError **))gC4Lib)(self, _cmd, desc, &e);
-    NSLog(@"SHIM Metal MTL4Compiler newLibraryWithDescriptor %@ -> %@ %@", [desc name], lib ? @"ok" : @"FAILED", e ?: @"");
+    SHIMLog(@"SHIM Metal MTL4Compiler newLibraryWithDescriptor %@ -> %@ %@", [desc name], lib ? @"ok" : @"FAILED", e ?: @"");
     if (error) *error = e;
     return lib;
 }
@@ -275,17 +302,17 @@ static const NSUInteger kManagedOption = 1 << MTLResourceStorageModeShift;  // M
 static NSUInteger ShimFixOptions(NSUInteger options, const char *where) {
     if ((options & MTLResourceStorageModeMask) != kManagedOption) return options;
     static int n;
-    if (!n++) NSLog(@"SHIM Metal managed storage -> shared (first at %s)", where);
+    if (!n++) SHIMLog(@"SHIM Metal managed storage -> shared (first at %s)", where);
     return (options & ~MTLResourceStorageModeMask) | MTLResourceStorageModeShared;
 }
 static IMP gBufLen, gBufBytes, gBufNoCopy, gTexSetMode, gTexSetOpts, gHeapSetMode, gHeapSetOpts;
-static id ShimBufLen(id self, SEL _cmd, NSUInteger len, NSUInteger opts) {
+static __attribute__((ns_returns_retained)) id ShimBufLen(id self, SEL _cmd, NSUInteger len, NSUInteger opts) {
     return ((id (*)(id, SEL, NSUInteger, NSUInteger))gBufLen)(self, _cmd, len, ShimFixOptions(opts, "newBufferWithLength"));
 }
-static id ShimBufBytes(id self, SEL _cmd, const void *p, NSUInteger len, NSUInteger opts) {
+static __attribute__((ns_returns_retained)) id ShimBufBytes(id self, SEL _cmd, const void *p, NSUInteger len, NSUInteger opts) {
     return ((id (*)(id, SEL, const void *, NSUInteger, NSUInteger))gBufBytes)(self, _cmd, p, len, ShimFixOptions(opts, "newBufferWithBytes"));
 }
-static id ShimBufNoCopy(id self, SEL _cmd, void *p, NSUInteger len, NSUInteger opts, id dealloc) {
+static __attribute__((ns_returns_retained)) id ShimBufNoCopy(id self, SEL _cmd, void *p, NSUInteger len, NSUInteger opts, id dealloc) {
     return ((id (*)(id, SEL, void *, NSUInteger, NSUInteger, id))gBufNoCopy)(self, _cmd, p, len, ShimFixOptions(opts, "newBufferWithBytesNoCopy"), dealloc);
 }
 static void ShimTexSetMode(id self, SEL _cmd, NSUInteger mode) {
@@ -308,7 +335,7 @@ static IMP Swap(Class c, SEL s, IMP imp) {
 }
 
 __attribute__((constructor)) static void ShimAbsorbInit(void) {
-    if ([NSBundle.mainBundle.infoDictionary[@"SHIMNoEarlyMetal"] boolValue]) { NSLog(@"SHIM early Metal setup skipped"); return; }
+    if ([NSBundle.mainBundle.infoDictionary[@"SHIMNoEarlyMetal"] boolValue]) { SHIMLog(@"SHIM early Metal setup skipped"); return; }
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     Class dc = object_getClass(device);
     ShimAbsorbMissing(dc);
@@ -352,7 +379,7 @@ __attribute__((constructor)) static void ShimMemoryInit(void) {
     if (!gb) return;
     gReportedMemory = (unsigned long long)(gb.doubleValue * 1073741824.0);
     method_setImplementation(class_getInstanceMethod(NSProcessInfo.class, @selector(physicalMemory)), (IMP)ShimPhysicalMemory);
-    NSLog(@"SHIM reporting %.0f GB of RAM", gb.doubleValue);
+    SHIMLog(@"SHIM reporting %.0f GB of RAM", gb.doubleValue);
 }
 
 // MARK: run-loop modes. On macOS, AppKit's modes (NSEventTrackingRunLoopMode, NSModalPanelRunLoopMode)
@@ -368,7 +395,7 @@ static BOOL ShimRunMode(NSRunLoop *self, SEL _cmd, NSRunLoopMode mode, NSDate *l
             if (![seen containsObject:mode]) {
                 [seen addObject:mode];
                 CFRunLoopAddCommonMode(self.getCFRunLoop, (__bridge CFStringRef)mode);
-                NSLog(@"SHIM run loop mode %@ added to common modes", mode);
+                SHIMLog(@"SHIM run loop mode %@ added to common modes", mode);
             }
         }
     }
@@ -394,7 +421,7 @@ static void ShimTraceIMP(id self, SEL _cmd, void *a, void *b, void *c, void *d) 
     @synchronized (NSNull.null) {
         if (!counts) counts = [NSMutableDictionary new];
         int n = [counts[key] intValue] + 1; counts[key] = @(n);
-        if (n <= 20) NSLog(@"SHIM trace -[%@] #%d arg=%p", key, n, a);
+        if (n <= 20) SHIMLog(@"SHIM trace -[%@] #%d arg=%p", key, n, a);
     }
     if (orig) ((void (*)(id, SEL, void *, void *, void *, void *))orig)(self, _cmd, a, b, c, d);
 }
@@ -405,10 +432,10 @@ static void ShimInstallTraces(void) {
         NSArray *p = [entry componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@" ."]];
         Class c = NSClassFromString(p.firstObject);
         Method m = c ? class_getInstanceMethod(c, NSSelectorFromString(p.lastObject)) : NULL;
-        if (!m) { NSLog(@"SHIM trace: %@ not found", entry); continue; }
+        if (!m) { SHIMLog(@"SHIM trace: %@ not found", entry); continue; }
         NSString *key = [NSString stringWithFormat:@"%@ %@", p.firstObject, p.lastObject];
         gTraced[key] = [NSValue valueWithPointer:method_setImplementation(m, (IMP)ShimTraceIMP)];
-        NSLog(@"SHIM trace on %@", entry);
+        SHIMLog(@"SHIM trace on %@", entry);
     }
 }
 
@@ -428,7 +455,7 @@ static void ShimLogPacing(NSString *what, double a, double b, double c) {
         if ([last[what] isEqualToString:v]) return;
         last[what] = v;
     }
-    NSLog(@"SHIM pacing %@: %.4f %.4f %.4f", what, a, b, c);
+    SHIMLog(@"SHIM pacing %@: %.4f %.4f %.4f", what, a, b, c);
 }
 static void ShimSetRange(id self, SEL _cmd, CAFrameRateRange r) {
     ShimLogPacing(@"displayLink preferredFrameRateRange min/max/preferred", r.minimum, r.maximum, r.preferred);
@@ -464,25 +491,25 @@ __attribute__((constructor)) static void ShimPacingLogInit(void) {
 static IMP gSetButtonHandler, gSetDpadHandler, gSetPadHandler;
 static _Atomic int gGCHandlersSet, gGCFired;
 static void ShimSetButtonHandler(id self, SEL _cmd, GCControllerButtonValueChangedHandler h) {
-    if (atomic_fetch_add(&gGCHandlersSet, 1) < 3) NSLog(@"SHIM GC game set button handler on %@", [self localizedName] ?: NSStringFromClass([self class]));
+    if (atomic_fetch_add(&gGCHandlersSet, 1) < 3) SHIMLog(@"SHIM GC game set button handler on %@", [self localizedName] ?: NSStringFromClass([self class]));
     GCControllerButtonValueChangedHandler w = h ? ^(GCControllerButtonInput *b, float v, BOOL p) {
-        if (atomic_fetch_add(&gGCFired, 1) < 5) NSLog(@"SHIM GC button handler fired %@ %.2f", b.localizedName, v);
+        if (atomic_fetch_add(&gGCFired, 1) < 5) SHIMLog(@"SHIM GC button handler fired %@ %.2f", b.localizedName, v);
         h(b, v, p);
     } : nil;
     ((void (*)(id, SEL, id))gSetButtonHandler)(self, _cmd, w);
 }
 static void ShimSetDpadHandler(id self, SEL _cmd, GCControllerDirectionPadValueChangedHandler h) {
-    if (atomic_fetch_add(&gGCHandlersSet, 1) < 3) NSLog(@"SHIM GC game set dpad handler");
+    if (atomic_fetch_add(&gGCHandlersSet, 1) < 3) SHIMLog(@"SHIM GC game set dpad handler");
     GCControllerDirectionPadValueChangedHandler w = h ? ^(GCControllerDirectionPad *d, float x, float y) {
-        if (atomic_fetch_add(&gGCFired, 1) < 5) NSLog(@"SHIM GC dpad handler fired %.2f %.2f", x, y);
+        if (atomic_fetch_add(&gGCFired, 1) < 5) SHIMLog(@"SHIM GC dpad handler fired %.2f %.2f", x, y);
         h(d, x, y);
     } : nil;
     ((void (*)(id, SEL, id))gSetDpadHandler)(self, _cmd, w);
 }
 static void ShimSetPadHandler(id self, SEL _cmd, GCExtendedGamepadValueChangedHandler h) {
-    NSLog(@"SHIM GC game set extendedGamepad handler");
+    SHIMLog(@"SHIM GC game set extendedGamepad handler");
     GCExtendedGamepadValueChangedHandler w = h ? ^(GCExtendedGamepad *g, GCControllerElement *e) {
-        if (atomic_fetch_add(&gGCFired, 1) < 5) NSLog(@"SHIM GC gamepad handler fired");
+        if (atomic_fetch_add(&gGCFired, 1) < 5) SHIMLog(@"SHIM GC gamepad handler fired");
         h(g, e);
     } : nil;
     ((void (*)(id, SEL, id))gSetPadHandler)(self, _cmd, w);

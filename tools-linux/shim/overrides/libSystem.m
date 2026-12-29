@@ -1,0 +1,864 @@
+// libSystem on iOS: path redirects, case-insensitive paths, crash-site logging.
+#import "shimlog.h"
+#import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <dispatch/dispatch.h>
+#import <dlfcn.h>
+#import <copyfile.h>
+#import <mach-o/dyld.h>
+#import <dirent.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <fts.h>
+#import <pthread.h>
+#import <stdarg.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <sys/stat.h>
+#import <sys/mount.h>
+#import <sys/time.h>
+#import <signal.h>
+#import <objc/runtime.h>
+#import <sys/ucontext.h>
+#import <unistd.h>
+
+static void *RealLibc(const char *name) {
+    static void *h;
+    if (!h) h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
+    return dlsym(h, name);
+}
+
+// MARK: Shim config, read once from the app's Info.plist (the converter writes SHIMMacRoot /
+// SHIMPathRedirects / SHIMAppParentRedirect / SHIMReportedMemoryGB there).
+//
+// The redirect chain below runs from stat/open/access during dyld initialization, and
+// NSBundle.mainBundle initialization itself calls stat -- so anything that touches NSBundle
+// here re-enters the same os_unfair_lock and aborts the process (Abort Cause 259, recursive
+// lock). Everything in this section is pure C + CoreFoundation + the real libc (via RealLibc);
+// it never calls NSBundle/NSString and never any symbol this shim exports.
+typedef struct { const char *key, *value; } ShimRedirect;
+
+static struct {
+    const char *macRoot;            // SHIMMacRoot
+    const char *appParentRedirect;  // SHIMAppParentRedirect
+    ShimRedirect *redirects;        // SHIMPathRedirects (string -> string)
+    size_t redirectCount;
+    double reportedMemoryGB;        // SHIMReportedMemoryGB (0 when absent)
+    const char *migrate;            // SHIMMigrateResources ("<srcRel>=<dstRel>", NULL when absent)
+} gShimCfg;
+
+static _Thread_local int gShimCfgLoading;  // same-thread re-entry guard (never recurses)
+static dispatch_once_t gShimCfgOnce;
+
+// Read a whole file with the real libc (never the shim's open/stat).
+static char *SlurpFile(const char *path) {
+    int (*realOpen)(const char *, int, ...) = RealLibc("open");
+    int (*realClose)(int) = RealLibc("close");
+    int (*realFstat)(int, struct stat *) = RealLibc("fstat");
+    ssize_t (*realRead)(int, void *, size_t) = RealLibc("read");
+    if (!realOpen || !realClose || !realFstat || !realRead) return NULL;
+    int fd = realOpen(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (realFstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > (16 << 20)) {
+        realClose(fd);
+        return NULL;
+    }
+    size_t cap = (size_t)st.st_size + 1;
+    char *buf = malloc(cap);
+    if (!buf) { realClose(fd); return NULL; }
+    size_t got = 0;
+    while (got + 1 < cap) {
+        ssize_t n = realRead(fd, buf + got, cap - 1 - got);
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    realClose(fd);
+    buf[got] = '\0';
+    return buf;
+}
+
+// Copy a CFString into process-lifetime malloc'd storage; NULL for non-strings.
+static const char *PlistCopyString(CFTypeRef v) {
+    if (!v || CFGetTypeID(v) != CFStringGetTypeID()) return NULL;
+    CFStringRef s = (CFStringRef)v;
+    CFIndex maxB = CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), kCFStringEncodingUTF8) + 1;
+    char *buf = malloc((size_t)maxB);
+    if (!buf) return NULL;
+    if (!CFStringGetCString(s, buf, maxB, kCFStringEncodingUTF8)) { free(buf); return NULL; }
+    return buf;
+}
+
+static const char *PlistString(CFDictionaryRef dict, const char *key) {
+    CFStringRef k = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
+    if (!k) return NULL;
+    const char *v = PlistCopyString(CFDictionaryGetValue(dict, k));
+    CFRelease(k);
+    return v;
+}
+
+static CFStringRef PlistKey(const char *key) {
+    return CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
+}
+
+static void ParseShimConfig(void) {
+    // The converted binary sits at the bundle root: <bundle>/<exe>; Info.plist sits beside it.
+    char exe[PATH_MAX];
+    uint32_t n = sizeof exe;
+    int (*realNSGEP)(char *, uint32_t *) = RealLibc("_NSGetExecutablePath");
+    if (!realNSGEP || realNSGEP(exe, &n) != 0) return;
+    char bundle[PATH_MAX];
+    strlcpy(bundle, exe, sizeof bundle);
+    char *slash = strrchr(bundle, '/');
+    if (!slash) return;
+    if (slash == bundle) bundle[1] = '\0'; else *slash = '\0';   // dirname(exe)
+    char plistPath[PATH_MAX];
+    snprintf(plistPath, sizeof plistPath, "%s/Info.plist", bundle);
+    char *bytes = SlurpFile(plistPath);
+    if (!bytes) return;
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)bytes, (CFIndex)strlen(bytes));
+    free(bytes);
+    if (!data) return;
+    CFPropertyListRef pl = CFPropertyListCreateWithData(kCFAllocatorDefault, data, kCFPropertyListImmutable, NULL, NULL);
+    CFRelease(data);
+    if (!pl) return;
+    if (CFGetTypeID(pl) != CFDictionaryGetTypeID()) { CFRelease(pl); return; }
+    CFDictionaryRef dict = (CFDictionaryRef)pl;
+    gShimCfg.macRoot = PlistString(dict, "SHIMMacRoot");
+    gShimCfg.appParentRedirect = PlistString(dict, "SHIMAppParentRedirect");
+    gShimCfg.migrate = PlistString(dict, "SHIMMigrateResources");
+    CFStringRef redKey = PlistKey("SHIMPathRedirects");
+    CFTypeRef red = redKey ? CFDictionaryGetValue(dict, redKey) : NULL;
+    if (redKey) CFRelease(redKey);
+    if (red && CFGetTypeID(red) == CFDictionaryGetTypeID()) {
+        CFDictionaryRef rd = (CFDictionaryRef)red;
+        CFIndex cnt = CFDictionaryGetCount(rd);
+        if (cnt > 0) {
+            const void **keys = calloc((size_t)cnt, sizeof(void *));
+            const void **vals = calloc((size_t)cnt, sizeof(void *));
+            gShimCfg.redirects = calloc((size_t)cnt, sizeof(ShimRedirect));
+            if (keys && vals && gShimCfg.redirects) {
+                CFDictionaryGetKeysAndValues(rd, keys, vals);
+                size_t k = 0;
+                for (CFIndex i = 0; i < cnt; i++) {
+                    const char *ck = PlistCopyString((CFTypeRef)keys[i]);
+                    const char *cv = PlistCopyString((CFTypeRef)vals[i]);
+                    if (ck && cv) { gShimCfg.redirects[k].key = ck; gShimCfg.redirects[k].value = cv; k++; }
+                    else { free((void *)ck); free((void *)cv); }
+                }
+                gShimCfg.redirectCount = k;
+            }
+            free(keys); free(vals);
+        }
+    }
+    CFStringRef memKey = PlistKey("SHIMReportedMemoryGB");
+    CFTypeRef mem = memKey ? CFDictionaryGetValue(dict, memKey) : NULL;
+    if (memKey) CFRelease(memKey);
+    if (mem && CFGetTypeID(mem) == CFNumberGetTypeID()) {
+        double d = 0;
+        if (CFNumberGetValue((CFNumberRef)mem, kCFNumberDoubleType, &d) && d > 0) gShimCfg.reportedMemoryGB = d;
+    }
+    CFRelease(pl);
+}
+
+// Load the config once. Safe from anywhere, including dyld initialization; a same-thread
+// re-entry (which cannot happen now that nothing here touches Foundation) keeps the empty
+// config instead of recursing or deadlocking.
+static void ShimConfigLoad(void) {
+    if (gShimCfgLoading) return;
+    gShimCfgLoading = 1;
+    dispatch_once(&gShimCfgOnce, ^{ ParseShimConfig(); });
+    gShimCfgLoading = 0;
+}
+
+// MARK: Home directory (the app's data container). NSHomeDirectory() == $HOME for iOS app
+// processes; read it with pure C so the redirect chain never calls Foundation. Cached once.
+static const char *ShimHome(void) {
+    static char home[PATH_MAX];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *h = getenv("HOME");
+        if (!h || !*h) {
+            // Fallback when HOME is unset: launchd also exports TMPDIR=<container>/tmp for
+            // app processes, so recover the container from it; /var/mobile is the last resort
+            // (a real directory, but the sandbox blocks writes outside the container).
+            static char tmpHome[PATH_MAX];
+            const char *t = getenv("TMPDIR");
+            size_t tn = t ? strlen(t) : 0;
+            if (t && tn > 4 && !strcmp(t + tn - 4, "/tmp")) {
+                strlcpy(tmpHome, t, sizeof tmpHome);
+                tmpHome[tn - 4] = '\0';
+                h = tmpHome;
+            } else {
+                h = "/var/mobile";
+            }
+        }
+        strlcpy(home, h, sizeof home);
+    });
+    return home;
+}
+
+// MARK: One-shot resource migration (Info.plist SHIMMigrateResources, "<srcRel>=<dstRel>").
+// A full install keeps its game data inside the (read-only) app bundle, which every reinstall
+// replaces; a later "small IPA" points the game at the same data under Documents instead. On
+// first launch copy <bundle-root>/<srcRel> to <home>/<dstRel> so the data survives reinstalls.
+// A sibling marker file <dst>.shim_migrated records that the copy happened; later launches skip.
+//
+// The copy can be tens of GB, far too slow to do inline: the constructor below only validates
+// the config and spawns a detached thread, everything happens there. Pure C + real libc
+// (RealLibc) + write(2) -- never Foundation/NSLog and never this file's own redirecting
+// open/stat/access/unlink/rmdir/opendir/mkdir/rename exports.
+
+#define SHIM_MIGRATE_MARKER ".shim_migrated"
+
+// stderr log line (snprintf + write). Only the migration thread logs here; no lock needed.
+__attribute__((format(printf, 1, 2)))
+static void ShimMigrateLog(const char *fmt, ...) {
+    char line[2304];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    if (n > 0) {
+        if (n > (int)sizeof line) n = (int)sizeof line;
+        write(2, line, (size_t)n);
+    }
+}
+
+// Recursive delete with the real libc (the shim's opendir/unlink/rmdir exports redirect).
+static int ShimMigrateRmrf(const char *path) {
+    static int (*realStat)(const char *, struct stat *);
+    static int (*realUnlink)(const char *);
+    static int (*realRmdir)(const char *);
+    static DIR *(*realOpendir)(const char *);
+    static struct dirent *(*realReaddir)(DIR *);
+    static void (*realClosedir)(DIR *);
+    if (!realStat) {
+        realStat = RealLibc("stat");
+        realUnlink = RealLibc("unlink");
+        realRmdir = RealLibc("rmdir");
+        realOpendir = RealLibc("opendir");
+        realReaddir = RealLibc("readdir");
+        realClosedir = RealLibc("closedir");
+    }
+    if (!realStat || !realUnlink || !realRmdir || !realOpendir || !realReaddir || !realClosedir) return -1;
+    struct stat st;
+    if (realStat(path, &st) != 0) return 0;                        // already gone
+    if (!S_ISDIR(st.st_mode)) return realUnlink(path) == 0 ? 0 : -1;
+    DIR *d = realOpendir(path);
+    if (!d) return -1;
+    int rc = 0;
+    struct dirent *e;
+    while ((e = realReaddir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char child[PATH_MAX];
+        snprintf(child, sizeof child, "%s/%s", path, e->d_name);
+        if (ShimMigrateRmrf(child) != 0) rc = -1;
+    }
+    realClosedir(d);
+    if (realRmdir(path) != 0) rc = -1;
+    return rc;
+}
+
+// Create a directory and missing parents with the real mkdir (EEXIST is fine).
+static void ShimMigrateMkdirp(const char *path) {
+    int (*realMkdir)(const char *, mode_t) = RealLibc("mkdir");
+    if (!realMkdir || !path || !*path) return;
+    char buf[PATH_MAX];
+    strlcpy(buf, path, sizeof buf);
+    for (char *p = buf + 1; *p; p++)
+        if (*p == '/') { *p = '\0'; realMkdir(buf, 0755); *p = '/'; }
+    realMkdir(buf, 0755);
+}
+
+// Log the free space of the filesystem holding dst, walking up until an existing ancestor
+// answers (dst itself usually does not exist yet). Best effort: no statfs symbol, just skip.
+static void ShimMigrateLogFree(const char *dst) {
+    int (*realStatfs)(const char *, struct statfs *) = RealLibc("statfs");
+    if (!realStatfs) return;
+    char probe[PATH_MAX];
+    strlcpy(probe, dst, sizeof probe);
+    for (;;) {
+        struct statfs sb;
+        if (realStatfs(probe, &sb) == 0) {
+            unsigned long long freeBytes = (unsigned long long)sb.f_bavail * (unsigned long long)sb.f_bsize;
+            ShimMigrateLog("SHIM migrate FREE %llu\n", freeBytes);
+            return;
+        }
+        char *slash = strrchr(probe, '/');
+        if (!slash || slash == probe) return;
+        *slash = '\0';
+    }
+}
+
+// The whole migration, off the launch path. arg = the SHIMMigrateResources value (config
+// storage lives for the whole process). Every file operation goes through RealLibc.
+static void *ShimMigrateThread(void *arg) {
+    const char *spec = (const char *)arg;
+    ShimConfigLoad();
+    if (!spec) return NULL;
+    // "<srcRel>=<dstRel>": split on the first '=' only; both halves must be non-empty.
+    const char *eq = strchr(spec, '=');
+    if (!eq || eq == spec || eq[1] == '\0') return NULL;
+    size_t srcLen = (size_t)(eq - spec);
+    const char *dstRel = eq + 1;
+    if (srcLen >= PATH_MAX) return NULL;
+    char srcRel[PATH_MAX];
+    memcpy(srcRel, spec, srcLen);
+    srcRel[srcLen] = '\0';
+
+    // The real app bundle root: dirname of the real executable path, like ParseShimConfig.
+    char exe[PATH_MAX];
+    uint32_t n = sizeof exe;
+    int (*realNSGEP)(char *, uint32_t *) = RealLibc("_NSGetExecutablePath");
+    if (!realNSGEP || realNSGEP(exe, &n) != 0) return NULL;
+    char bundle[PATH_MAX];
+    strlcpy(bundle, exe, sizeof bundle);
+    char *slash = strrchr(bundle, '/');
+    if (!slash) return NULL;
+    if (slash == bundle) bundle[1] = '\0'; else *slash = '\0';   // dirname(exe)
+
+    char src[PATH_MAX], dst[PATH_MAX];
+    if (snprintf(src, sizeof src, "%s/%s", bundle, srcRel) >= (int)sizeof src) return NULL;
+    if (snprintf(dst, sizeof dst, "%s/%s", ShimHome(), dstRel) >= (int)sizeof dst) return NULL;
+    char marker[PATH_MAX + sizeof SHIM_MIGRATE_MARKER];
+    if (snprintf(marker, sizeof marker, "%s%s", dst, SHIM_MIGRATE_MARKER) >= (int)sizeof marker) return NULL;
+    char tmp[PATH_MAX + 32];
+    if (snprintf(tmp, sizeof tmp, "%s.shimtmp-%d", dst, (int)getpid()) >= (int)sizeof tmp) return NULL;
+
+    int (*realAccess)(const char *, int) = RealLibc("access");
+    int (*realOpen)(const char *, int, ...) = RealLibc("open");
+    int (*realClose)(int) = RealLibc("close");
+    int (*realRename)(const char *, const char *) = RealLibc("rename");
+    int (*realCopyfile)(const char *, const char *, copyfile_state_t, copyfile_flags_t) = RealLibc("copyfile");
+    if (!realAccess || !realOpen || !realClose || !realRename || !realCopyfile) {
+        ShimMigrateLog("SHIM migrate FAIL init\n");
+        return NULL;
+    }
+
+    ShimMigrateLog("SHIM migrate start pid=%d %s -> %s\n", (int)getpid(), src, dst);
+    if (realAccess(marker, F_OK) == 0) {                          // migrated on an earlier launch
+        ShimMigrateLog("SHIM migrate skip marker\n");
+        return NULL;
+    }
+    if (realAccess(src, F_OK) != 0) {
+        ShimMigrateLog("SHIM migrate skip no src\n");
+        return NULL;
+    }
+    // dst is migration-managed: drop a stale copy (present without a marker) before re-copying.
+    if (realAccess(dst, F_OK) == 0 && ShimMigrateRmrf(dst) != 0) {
+        ShimMigrateLog("SHIM migrate FAIL rmtree errno=%d\n", errno);
+        return NULL;
+    }
+    // Drop a leftover temp dir from an earlier run that was killed mid-copy.
+    if (realAccess(tmp, F_OK) == 0 && ShimMigrateRmrf(tmp) != 0) {
+        ShimMigrateLog("SHIM migrate FAIL rmtmp errno=%d\n", errno);
+        return NULL;
+    }
+    // copyfile may not create missing parents; make sure dst's directory exists.
+    char dir[PATH_MAX];
+    strlcpy(dir, dst, sizeof dir);
+    char *dslash = strrchr(dir, '/');
+    if (dslash && dslash != dir) *dslash = '\0';
+    if (dir[0]) ShimMigrateMkdirp(dir);
+
+    ShimMigrateLogFree(dst);
+    int r = realCopyfile(src, tmp, NULL, COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_CLONE);
+    if (r != 0) {
+        ShimMigrateLog("SHIM migrate FAIL copy errno=%d\n", errno);
+        ShimMigrateRmrf(tmp);
+        return NULL;
+    }
+    // Atomic publish: tmp and dst share a parent, so rename() cannot cross filesystems.
+    if (realRename(tmp, dst) != 0) {
+        ShimMigrateLog("SHIM migrate FAIL rename errno=%d\n", errno);
+        ShimMigrateRmrf(tmp);
+        return NULL;
+    }
+    int fd = realOpen(marker, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        // Data is migrated but unmarked; the next launch would re-copy. Log and carry on.
+        ShimMigrateLog("SHIM migrate FAIL marker errno=%d\n", errno);
+    } else {
+        ssize_t (*realWrite)(int, const void *, size_t) = RealLibc("write");
+        if (realWrite) realWrite(fd, "1", 1);
+        realClose(fd);
+    }
+    ShimMigrateLog("SHIM migrate ok %s\n", dst);
+    return NULL;
+}
+
+// Launch the migration off the startup path (the copy can be tens of GB and would trip the
+// iOS launch watchdog). Invalid configs (no '=', or an empty side) are silently no-ops.
+__attribute__((constructor))
+static void ShimMigrateResources(void) {
+    ShimConfigLoad();
+    const char *spec = gShimCfg.migrate;
+    if (!spec || !*spec) return;
+    const char *eq = strchr(spec, '=');
+    if (!eq || eq == spec || eq[1] == '\0') return;
+    pthread_attr_t attr;
+    pthread_t th;
+    if (pthread_attr_init(&attr) != 0) return;
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int rc = pthread_create(&th, &attr, ShimMigrateThread, (void *)spec);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) ShimMigrateLog("SHIM migrate FAIL thread errno=%d\n", rc);
+}
+
+// MARK: Synthetic project descriptor for a *.uproject the package never shipped.
+// A packaged UE build opens its descriptor file at startup and stops with "Failed to open
+// descriptor file ..." when it is absent -- a cooked depot does not carry one. Serve any
+// *.uproject that is not on disk from a small descriptor written once into the app container
+// (Documents), so the engine's descriptor gate passes. The content is the minimal project
+// description: a monolithic build reads the Modules/Plugins lists for information only, so
+// FileVersion 3 with empty association/category/description is enough. The file name is
+// generic and the location is built at runtime from ShimHome(), so nothing here names a
+// game or bakes in an install directory.
+//
+// Like the redirect chain below this runs from open/stat/access during dyld initialization:
+// pure C + RealLibc + write(2) -- never Foundation/NSLog and never this file's own
+// redirecting open/stat/access/mkdir exports.
+
+#define SHIM_UPROJECT_REL "Documents/shim_ue_project.uproject"
+
+static const char SHIM_UPROJECT_JSON[] =
+    "{\n\t\"FileVersion\": 3,\n\t\"EngineAssociation\": \"\",\n\t\"Category\": \"\",\n\t\"Description\": \"\"\n}\n";
+
+// True only for a path whose last component ends in .uproject (case-insensitive, as on
+// macOS) and which the real file system does not have. A descriptor that really exists is
+// left alone and read as shipped.
+static int ShimUProjectMissing(const char *path) {
+    if (!path) return 0;
+    size_t n = strlen(path);
+    const size_t ext = sizeof ".uproject" - 1;
+    if (n < ext || strcasecmp(path + n - ext, ".uproject") != 0) return 0;
+    int (*realAccess)(const char *, int) = RealLibc("access");
+    if (!realAccess) return 0;
+    return realAccess(path, F_OK) != 0;
+}
+
+// Write the container copy with the real libc. Returns 1 once the descriptor is readable.
+static int ShimUProjectCreate(void) {
+    int (*realOpen)(const char *, int, ...) = RealLibc("open");
+    int (*realClose)(int) = RealLibc("close");
+    ssize_t (*realWrite)(int, const void *, size_t) = RealLibc("write");
+    if (!realOpen || !realClose || !realWrite) return 0;
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/%s", ShimHome(), SHIM_UPROJECT_REL);
+    if (n <= 0 || (size_t)n >= sizeof path) return 0;
+    char dir[PATH_MAX];                                    // <home>/Documents
+    strlcpy(dir, path, sizeof dir);
+    char *slash = strrchr(dir, '/');
+    if (!slash || slash == dir) return 0;
+    *slash = '\0';
+    ShimMigrateMkdirp(dir);                                // Documents always exists; be safe
+    int fd = realOpen(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return 0;
+    size_t len = strlen(SHIM_UPROJECT_JSON);
+    ssize_t w = realWrite(fd, SHIM_UPROJECT_JSON, len);
+    realClose(fd);
+    return w == (ssize_t)len;
+}
+
+// Hand back the container path, creating the descriptor on first use in this process.
+// Returns 0 and leaves buf untouched when it could not be written: the caller then keeps
+// the original path, which fails exactly as it did before this hook existed.
+static int ShimUProjectPath(char *buf, size_t size) {
+    static dispatch_once_t once;
+    static int ready;
+    dispatch_once(&once, ^{ ready = ShimUProjectCreate(); });
+    if (!ready) return 0;
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/%s", ShimHome(), SHIM_UPROJECT_REL);
+    if (n <= 0 || (size_t)n >= sizeof path || (size_t)n >= size) return 0;
+    strlcpy(buf, path, size);
+    return 1;
+}
+
+// MARK: Path redirects (Info.plist SHIMPathRedirects: {"/Resources/Packages": "Documents/packages"})
+// Big game data lives in the app's Documents (pushed once, survives reinstalls) instead of
+// the bundle. Any path containing a key (case-insensitive) is rewritten from that point to
+// <home>/<value>. Covers the libc file calls Mac games use.
+
+static const char *FixCase(const char *path, char *buf, size_t size);
+
+// Returns path itself, or a rewritten copy in buf (redirects, then case-insensitive matching).
+static const char *RedirectOnly(const char *path, char *buf, size_t size);
+static const char *Redirect(const char *path, char *buf, size_t size) {
+    if (!path) return path;
+    char tmp[PATH_MAX];
+    const char *p = RedirectOnly(path, tmp, sizeof tmp);
+    const char *f = FixCase(p, buf, size);
+    if (f == p && p == tmp) { strlcpy(buf, tmp, size); f = buf; }
+    // Last link of the chain: a UE descriptor that is still missing after every redirect is
+    // served from the synthetic container copy (see above). ShimUProjectMissing reads f
+    // before anything writes buf, so f aliasing buf here is safe.
+    if (!ShimUProjectMissing(f)) return f;
+    return ShimUProjectPath(buf, size) ? buf : f;
+}
+// Info.plist SHIMAppParentRedirect = "Documents/<game>": games that keep data next to their .app
+// (Cyberpunk: archive/, engine/, r6/) see the iOS install folder there, which is read-only and
+// changes per install. Paths in the app's parent folder (other than the app) go to <home>/<value>.
+static const char *AppParentRedirect(const char *path, char *buf, size_t size) {
+    static char parent[PATH_MAX], privParent[PATH_MAX], app[NAME_MAX + 1];
+    static size_t parentLen, privLen;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ShimConfigLoad();
+        if (!gShimCfg.appParentRedirect) return;
+        char exe[PATH_MAX]; uint32_t n = sizeof exe;
+        int (*realNSGEP)(char *, uint32_t *) = RealLibc("_NSGetExecutablePath");
+        if (!realNSGEP || realNSGEP(exe, &n)) return;
+        char bundle[PATH_MAX];                                   // .../<UUID>/X.app
+        strlcpy(bundle, exe, sizeof bundle);
+        char *slash = strrchr(bundle, '/');
+        if (!slash) return;
+        if (slash == bundle) bundle[1] = '\0'; else *slash = '\0';   // dirname(exe)
+        const char *dot = strrchr(bundle, '/');                  // the .app directory name
+        strlcpy(app, dot ? dot + 1 : bundle, sizeof app);
+        slash = strrchr(bundle, '/');
+        if (!slash) return;                                      // bundle at the filesystem root
+        if (slash == bundle) bundle[1] = '\0'; else *slash = '\0';   // dirname(bundle)
+        strlcpy(parent, bundle, sizeof parent);
+        if (!strncmp(parent, "/private/", 9)) strlcpy(privParent, parent + 8, sizeof privParent);
+        else snprintf(privParent, sizeof privParent, "/private%s", parent);
+        parentLen = strlen(parent); privLen = strlen(privParent);
+    });
+    if (!parentLen || !path) return path;
+    const char *rest = NULL;
+    if (!strncmp(path, parent, parentLen) && path[parentLen] == '/') rest = path + parentLen + 1;
+    else if (!strncmp(path, privParent, privLen) && path[privLen] == '/') rest = path + privLen + 1;
+    if (!rest || (!strncmp(rest, app, strlen(app)) && (rest[strlen(app)] == '/' || !rest[strlen(app)]))) return path;
+    snprintf(buf, size, "%s/%s/%s", ShimHome(), gShimCfg.appParentRedirect, rest);
+    return buf;
+}
+
+static const char *RedirectOnly(const char *path, char *buf, size_t size) {
+    const char *a = AppParentRedirect(path, buf, size);
+    if (a != path) return a;
+    ShimConfigLoad();
+    if (!path || gShimCfg.redirectCount == 0) return path;
+    for (size_t i = 0; i < gShimCfg.redirectCount; i++) {
+        const ShimRedirect *r = &gShimCfg.redirects[i];
+        const char *hit = strcasestr(path, r->key);
+        if (!hit) continue;
+        snprintf(buf, size, "%s/%s%s", ShimHome(), r->value, hit + strlen(r->key));
+        return buf;
+    }
+    return path;
+}
+
+// Mac file systems ignore case and Mac games rely on it (Crimson Desert lowercases its whole
+// save path). For paths inside the app container, match each component case-insensitively
+// against the disk, like macOS. Only runs when the exact path doesn't exist.
+static const char *FixCase(const char *path, char *buf, size_t size) {
+    static char home[PATH_MAX], privHome[PATH_MAX];
+    static size_t homeLen, privLen;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        strlcpy(home, ShimHome(), sizeof home);  // /private/var/mobile/... or /var/...
+        if (!strncmp(home, "/private/", 9)) strlcpy(privHome, home + 8, sizeof privHome);       // /var/...
+        else snprintf(privHome, sizeof privHome, "/private%s", home);
+        homeLen = strlen(home); privLen = strlen(privHome);
+    });
+    size_t prefix = 0;
+    if (!strncasecmp(path, home, homeLen)) prefix = homeLen;
+    else if (!strncasecmp(path, privHome, privLen)) prefix = privLen;
+    else return path;
+    static int (*realAccess)(const char *, int);
+    if (!realAccess) realAccess = RealLibc("access");
+    if (realAccess(path, F_OK) == 0) return path;
+    static DIR *(*realOpendir)(const char *);
+    if (!realOpendir) realOpendir = RealLibc("opendir");
+    char out[PATH_MAX];
+    strlcpy(out, home, sizeof out);
+    const char *rest = path + prefix;
+    while (*rest == '/') rest++;
+    while (*rest) {
+        const char *slash = strchr(rest, '/');
+        size_t len = slash ? (size_t)(slash - rest) : strlen(rest);
+        char comp[NAME_MAX + 1];
+        snprintf(comp, sizeof comp, "%.*s", (int)len, rest);
+        char probe[PATH_MAX];
+        snprintf(probe, sizeof probe, "%s/%s", out, comp);
+        if (realAccess(probe, F_OK) != 0) {
+            DIR *d = realOpendir(out);
+            struct dirent *e;
+            while (d && (e = readdir(d))) if (!strcasecmp(e->d_name, comp)) { strlcpy(comp, e->d_name, sizeof comp); break; }
+            if (d) closedir(d);
+        }
+        strlcat(out, "/", sizeof out);
+        strlcat(out, comp, sizeof out);
+        rest += len;
+        while (*rest == '/') rest++;
+    }
+    strlcpy(buf, out, size);
+    return buf;
+}
+
+#define REAL(ret, name, ...) static ret (*real)(__VA_ARGS__); if (!real) real = RealLibc(name)
+
+// First 40 distinct paths the app looks for and doesn't find (where does it expect its data?).
+// Pure C + write(2): this runs from stat/open/access during dyld initialization, where
+// NSLog/NSMutableSet are not usable (they would re-enter the very locks that abort startup).
+static void LogMissing(const char *call, const char *path, int r) {
+    int saved = errno;                                      // save before anything can clobber errno
+    if (r != -1 || saved != ENOENT || !path) return;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static char *seen[40];
+    static int n;
+    int fresh = 0;
+    pthread_mutex_lock(&lock);
+    if (n < 40) {
+        int dup = 0;
+        for (int i = 0; i < n; i++) if (!strcmp(seen[i], path)) { dup = 1; break; }
+        if (!dup) {
+            size_t len = strlen(path) + 1;                  // process-lifetime cache, never freed
+            char *copy = malloc(len);
+            if (copy) { memcpy(copy, path, len); seen[n++] = copy; fresh = 1; }
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if (!fresh) return;
+    char line[512];
+    int len = snprintf(line, sizeof line, "SHIM missing file (%s): %s\n", call, path);
+    if (len > 0) {
+        if (len > (int)sizeof line) len = (int)sizeof line;
+        write(2, line, (size_t)len);
+    }
+    errno = saved;
+}
+#define EXPORT __attribute__((visibility("default")))
+
+EXPORT int open(const char *path, int flags, ...) {
+    REAL(int, "open", const char *, int, ...);
+    int mode = 0;
+    if (flags & O_CREAT) { va_list ap; va_start(ap, flags); mode = va_arg(ap, int); va_end(ap); }
+    char buf[PATH_MAX]; int r = real(Redirect(path, buf, sizeof buf), flags, mode);
+    LogMissing("open", path, r); return r;
+}
+EXPORT FILE *fopen(const char *path, const char *m) { REAL(FILE *, "fopen", const char *, const char *); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf), m); }
+EXPORT int stat(const char *path, struct stat *st) {
+    REAL(int, "stat", const char *, struct stat *); char buf[PATH_MAX];
+    int r = real(Redirect(path, buf, sizeof buf), st); LogMissing("stat", path, r); return r;
+}
+EXPORT int access(const char *path, int m) {
+    REAL(int, "access", const char *, int); char buf[PATH_MAX];
+    int r = real(Redirect(path, buf, sizeof buf), m); LogMissing("access", path, r); return r;
+}
+EXPORT DIR *opendir(const char *path) { REAL(DIR *, "opendir", const char *); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf)); }
+EXPORT int mkdir(const char *path, mode_t m) { REAL(int, "mkdir", const char *, mode_t); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf), m); }
+EXPORT int rmdir(const char *path) { REAL(int, "rmdir", const char *); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf)); }
+EXPORT int unlink(const char *path) { REAL(int, "unlink", const char *); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf)); }
+EXPORT int remove(const char *path) { REAL(int, "remove", const char *); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf)); }
+EXPORT int chdir(const char *path) {
+    REAL(int, "chdir", const char *);
+    char buf[PATH_MAX];
+    const char *p = Redirect(path, buf, sizeof buf);
+    int r = real(p);
+    SHIMLog(@"SHIM chdir \"%s\" (as %s) -> %d", path, p, r);
+    return r;
+}
+// Mac games derive their folders from the executable path; report the Mac layout like
+// -[NSBundle executablePath] does (the real binary sits at the bundle root, see convert_app.py).
+EXPORT int _NSGetExecutablePath(char *out, uint32_t *size) {
+    REAL(int, "_NSGetExecutablePath", char *, uint32_t *);
+    char exe[PATH_MAX]; uint32_t n = sizeof exe;
+    if (real(exe, &n) != 0) return real(out, size);
+    ShimConfigLoad();
+    char path[PATH_MAX];
+    const char *root = gShimCfg.macRoot;
+    if (!root) {
+        strlcpy(path, exe, sizeof path);
+    } else {
+        char dir[PATH_MAX];                                   // the bundle root
+        strlcpy(dir, exe, sizeof dir);
+        char *slash = strrchr(dir, '/');
+        if (!slash) dir[0] = '\0';
+        else if (slash == dir) dir[1] = '\0';
+        else *slash = '\0';
+        const char *name = strrchr(exe, '/');
+        name = name ? name + 1 : exe;
+        snprintf(path, sizeof path, "%s/%s/Contents/MacOS/%s", dir, root, name);
+    }
+    if (strlen(path) + 1 > *size) { *size = (uint32_t)(strlen(path) + 1); return -1; }
+    strlcpy(out, path, *size);
+    return 0;
+}
+// Foundation's chdir doesn't come through the export above (No Man's Sky: changeCurrentDirectoryPath:
+// <bundle>/Contents/Resources/GAMEDATA, then opens gpu.cfg relative to it).
+static BOOL ShimChangeDir(id self, SEL _cmd, NSString *path) { return chdir(path.fileSystemRepresentation) == 0; }
+// Same for existence checks (No Man's Sky tests Contents/Resources/GAMEDATA before changing into it).
+static BOOL ShimExistsDir(id self, SEL _cmd, NSString *path, BOOL *isDir) {
+    struct stat st;
+    if (!path || stat(path.fileSystemRepresentation, &st) != 0) return NO;  // our stat redirects
+    if (isDir) *isDir = S_ISDIR(st.st_mode);
+    return YES;
+}
+static BOOL ShimExists(id self, SEL _cmd, NSString *path) { return ShimExistsDir(self, _cmd, path, NULL); }
+__attribute__((constructor)) static void HookChangeDir(void) {
+    class_replaceMethod(NSFileManager.class, @selector(changeCurrentDirectoryPath:), (IMP)ShimChangeDir, "c@:@");
+    class_replaceMethod(NSFileManager.class, @selector(fileExistsAtPath:), (IMP)ShimExists, "c@:@");
+    class_replaceMethod(NSFileManager.class, @selector(fileExistsAtPath:isDirectory:), (IMP)ShimExistsDir, "c@:@^c");
+}
+EXPORT int rename(const char *a, const char *b) {
+    REAL(int, "rename", const char *, const char *);
+    char b1[PATH_MAX], b2[PATH_MAX]; return real(Redirect(a, b1, sizeof b1), Redirect(b, b2, sizeof b2));
+}
+EXPORT char *shim_realpath(const char *path, char *out) __asm__("_realpath$DARWIN_EXTSN");
+char *shim_realpath(const char *path, char *out) {
+    REAL(char *, "realpath$DARWIN_EXTSN", const char *, char *); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf), out);
+}
+
+// MARK: Path hooks beyond open/stat/access. Some games fail during localization setup after the access()
+// redirect succeeds: BasicDatabase::Bootstrap then enumerates the schema folders with the
+// imported fts_open, which without a hook still names the (moved) Mac bundle layout, so the
+// enumeration comes back empty and the localization database has no tables. Engines also touch
+// data paths through lstat/statfs/readlink/utimes/freopen; redirect them all. fts_read/fts_close
+// /fts_set need no hook -- they only ever see the FTS handle, never a path.
+EXPORT FTS *fts_open(char *const *path_argv, int options, int (*compar)(const FTSENT **, const FTSENT **)) {
+    REAL(FTS *, "fts_open", char *const *, int, int (*)(const FTSENT **, const FTSENT **));
+    if (!path_argv) return real(path_argv, options, compar);
+    // A failed allocation below must stay invisible to the caller: the fallback paths restore
+    // this value when the real call succeeds; a failed real() call always keeps its own errno.
+    int entry_errno = errno;
+    size_t n = 0;
+    while (path_argv[n]) n++;
+    char **new_argv = calloc(n + 1, sizeof(char *));
+    if (!new_argv) {                              // no room to redirect: pass the original list
+        FTS *f = real(path_argv, options, compar);
+        if (f) errno = entry_errno;
+        return f;
+    }
+    for (size_t i = 0; i < n; i++) {
+        char buf[PATH_MAX];
+        char *copy = strdup(Redirect(path_argv[i], buf, sizeof buf));
+        if (!copy) {                              // allocation failed: fall back to the original list
+            while (i-- > 0) free(new_argv[i]);
+            free(new_argv);
+            FTS *f = real(path_argv, options, compar);
+            if (f) errno = entry_errno;
+            return f;
+        }
+        new_argv[i] = copy;
+    }
+    // Darwin/BSD fts copies each path into its FTSENT record at open time and does not keep
+    // the caller's array or strings, so release both once real() has returned -- success or
+    // NULL alike. The real call's errno survives the frees.
+    FTS *f = real(new_argv, options, compar);
+    int call_errno = errno;
+    for (size_t i = 0; i < n; i++) free(new_argv[i]);
+    free(new_argv);
+    errno = call_errno;
+    return f;
+}
+EXPORT int lstat(const char *path, struct stat *st) {
+    REAL(int, "lstat", const char *, struct stat *); char buf[PATH_MAX];
+    int r = real(Redirect(path, buf, sizeof buf), st); LogMissing("lstat", path, r); return r;
+}
+EXPORT int statfs(const char *path, struct statfs *buf) {
+    REAL(int, "statfs", const char *, struct statfs *); char p[PATH_MAX];
+    return real(Redirect(path, p, sizeof p), buf);
+}
+EXPORT ssize_t readlink(const char *path, char *buf, size_t bufsiz) {
+    REAL(ssize_t, "readlink", const char *, char *, size_t); char p[PATH_MAX];
+    return real(Redirect(path, p, sizeof p), buf, bufsiz);
+}
+EXPORT int utimes(const char *path, const struct timeval times[2]) {
+    REAL(int, "utimes", const char *, const struct timeval *); char p[PATH_MAX];
+    return real(Redirect(path, p, sizeof p), times);
+}
+EXPORT FILE *freopen(const char *path, const char *mode, FILE *stream) {
+    REAL(FILE *, "freopen", const char *, const char *, FILE *); char buf[PATH_MAX];
+    return real(Redirect(path, buf, sizeof buf), mode, stream);
+}
+
+// MARK: reported RAM (Info.plist SHIMReportedMemoryGB). Some engines size their address-space
+// reservations from RAM; a constrained device may need to report less.
+// NSProcessInfo.physicalMemory is handled in RuntimeHooks.
+#import <sys/sysctl.h>
+uint64_t ShimReportedMemory(void) {
+    static uint64_t v = UINT64_MAX;
+    if (v == UINT64_MAX) {
+        ShimConfigLoad();
+        v = (uint64_t)(gShimCfg.reportedMemoryGB * 1073741824.0);
+    }
+    return v;
+}
+EXPORT int sysctlbyname(const char *name, void *old, size_t *oldlen, void *newp, size_t newlen) {
+    REAL(int, "sysctlbyname", const char *, void *, size_t *, void *, size_t);
+    int r = real(name, old, oldlen, newp, newlen);
+    if (r == 0 && name && ShimReportedMemory() && (!strcmp(name, "hw.memsize") || !strcmp(name, "hw.physmem"))
+        && old && oldlen && *oldlen >= sizeof(uint64_t)) {
+        *(uint64_t *)old = ShimReportedMemory();
+        SHIMLog(@"SHIM sysctl %s -> %.0f GB", name, ShimReportedMemory() / 1073741824.0);
+    }
+    return r;
+}
+EXPORT int sysctl(int *mib, u_int n, void *old, size_t *oldlen, void *newp, size_t newlen) {
+    REAL(int, "sysctl", int *, u_int, void *, size_t *, void *, size_t);
+    int r = real(mib, n, old, oldlen, newp, newlen);
+    if (r == 0 && n >= 2 && mib[0] == CTL_HW && mib[1] == HW_MEMSIZE && ShimReportedMemory() && old && oldlen && *oldlen >= 8) {
+        *(uint64_t *)old = ShimReportedMemory();
+        SHIMLog(@"SHIM sysctl hw.memsize (mib) -> %.0f GB", ShimReportedMemory() / 1073741824.0);
+    }
+    return r;
+}
+
+// MARK: Crash handlers
+// Games install their own SIGSEGV/SIGBUS handlers, which swallow crashes (no iOS crash report;
+// No Man's Sky prints "Caught SIGSEGV" and spins). Log where the fault is, then run theirs.
+static struct sigaction gGameAction[NSIG];
+
+static void ShimLogAddr(const char *what, uintptr_t a) {
+    Dl_info d = {0};
+    char line[400];
+    if (dladdr((void *)a, &d) && d.dli_fname) {
+        const char *base = strrchr(d.dli_fname, '/');
+        snprintf(line, sizeof line, "SHIM FAULT %s 0x%lx = %s+0x%lx (%s)\n", what, (unsigned long)a,
+                 base ? base + 1 : d.dli_fname, (unsigned long)(a - (uintptr_t)d.dli_fbase), d.dli_sname ?: "?");
+    } else {
+        snprintf(line, sizeof line, "SHIM FAULT %s 0x%lx\n", what, (unsigned long)a);
+    }
+    write(2, line, strlen(line));
+}
+
+static void ShimFault(int sig, siginfo_t *si, void *ctx) {
+    static int logged;
+    if (logged++ < 3) {
+        ucontext_t *uc = ctx;
+        char line[120];
+        snprintf(line, sizeof line, "SHIM FAULT signal %d address 0x%lx\n", sig, (unsigned long)si->si_addr);
+        write(2, line, strlen(line));
+        ShimLogAddr("pc", (uintptr_t)arm_thread_state64_get_pc(uc->uc_mcontext->__ss));
+        ShimLogAddr("lr", (uintptr_t)arm_thread_state64_get_lr(uc->uc_mcontext->__ss));
+    }
+    struct sigaction *g = &gGameAction[sig];
+    if (g->sa_flags & SA_SIGINFO) g->sa_sigaction(sig, si, ctx);
+    else if (g->sa_handler != SIG_DFL && g->sa_handler != SIG_IGN) g->sa_handler(sig);
+    else signal(sig, SIG_DFL);  // returns and re-faults with the default action
+}
+
+EXPORT int sigaction(int sig, const struct sigaction *act, struct sigaction *old) {
+    REAL(int, "sigaction", int, const struct sigaction *, struct sigaction *);
+    BOOL fault = sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGABRT;
+    if (!fault || !act || act->sa_handler == SIG_DFL || act->sa_handler == SIG_IGN) return real(sig, act, old);
+    struct sigaction prev = gGameAction[sig], mine = *act;
+    mine.sa_sigaction = ShimFault;
+    mine.sa_flags |= SA_SIGINFO;
+    int r = real(sig, &mine, old);
+    if (r == 0) {
+        if (old && old->sa_sigaction == ShimFault) *old = prev;
+        gGameAction[sig] = *act;
+    }
+    return r;
+}
+
+EXPORT void (*signal(int sig, void (*h)(int)))(int) {
+    struct sigaction act = {0}, old = {0};
+    act.sa_handler = h;
+    sigemptyset(&act.sa_mask);
+    return sigaction(sig, &act, &old) == 0 ? old.sa_handler : SIG_ERR;
+}

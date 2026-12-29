@@ -2,7 +2,9 @@
 // (Info.plist SHIMStats). fps counts CAMetalLayer drawables handed out; cpu sums all threads
 // (100 = one core); mem is the physical footprint iOS's memory limit is measured against;
 // avail is what's left before that limit.
+#import "shimlog.h"
 #import <Foundation/Foundation.h>
+
 #import <GameController/GameController.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <mach/mach.h>
@@ -14,6 +16,13 @@ static atomic_uint gDrawables;
 static IMP gNextDrawable;
 
 static id ShimNextDrawable(id self, SEL _cmd) {
+    static int once; if (once++ < 6) {
+        CALayer *l = (CALayer *)self;
+        CAMetalLayer *m = (CAMetalLayer *)self;
+        SHIMLog(@"SHIM Metal layer bounds=%g x %g contentsScale=%g drawable=%g x %g",
+              l.bounds.size.width, l.bounds.size.height, l.contentsScale,
+              m.drawableSize.width, m.drawableSize.height);
+    }
     atomic_fetch_add(&gDrawables, 1);
     // Metal HUD follows a layer; games that swap or reconfigure layers lose it (Crimson Desert)
     static int hud = -1;
@@ -61,7 +70,7 @@ __attribute__((constructor)) static void ShimStatsInit(void) {
         static const char *thermal[] = {"nominal", "fair", "serious", "critical"};
         int threads = 0;
         double cpu = CPUPercent(&threads);
-        NSLog(@"SHIM STATS fps=%u cpu=%.0f mem=%.0f avail=%.0f threads=%d controllers=%lu loops=%u thermal=%s",
+        if (ShimDebugLog()) SHIMLog(@"SHIM STATS fps=%u cpu=%.0f mem=%.0f avail=%.0f threads=%d controllers=%lu loops=%u thermal=%s",
               atomic_exchange(&gDrawables, 0), cpu, FootprintMB(), os_proc_available_memory() / 1048576.0, threads, (unsigned long)GCController.controllers.count, atomic_exchange(&gLoops, 0),
               thermal[MIN(3, (int)NSProcessInfo.processInfo.thermalState)]);
     });
@@ -74,9 +83,9 @@ __attribute__((constructor)) static void ShimStatsInit(void) {
 __attribute__((constructor)) static void ShimControllerLogInit(void) {
     [NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidConnectNotification object:nil
         queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
-        NSLog(@"SHIM GC controller connected: %@ (now %lu)", [n.object vendorName], (unsigned long)GCController.controllers.count);
+        SHIMLog(@"SHIM GC controller connected: %@ (now %lu)", [n.object vendorName], (unsigned long)GCController.controllers.count);
     }];
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSLog(@"SHIM GC controllers at startup (main thread): %lu", (unsigned long)GCController.controllers.count);
+        SHIMLog(@"SHIM GC controllers at startup (main thread): %lu", (unsigned long)GCController.controllers.count);
     });
 }

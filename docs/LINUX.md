@@ -1,0 +1,260 @@
+# Linux toolchain — macOS arm64 apps on iPad without a Mac
+
+Status: **PoC validated** (2026-12-22) on an iPad Pro 13" M5 (iPadOS 27.4) driven from Linux.
+Verified: HelloUIKit (UIKit + Scene lifecycle), an AppKit+Metal probe, a small Cocoa app converted by
+`tools-linux/convert_app.py`, and a full-size commercial app (own arm64 macOS copy, converted by the
+Linux toolchain, signed with xtool and installed with `pymobiledevice3 apps install --streaming`).
+
+## 1. Host prerequisites
+
+- Linux x86_64 with enough disk (toolchains + SDK ≈ 8–10 GB; apps/games need much more).
+- **Swift 6.4.x toolchain** (provides clang 21 and `llvm-nm`, `llvm-objdump`, …). Download the tarball from
+  <https://www.swift.org/install/linux/>, extract to `~/toolchain/swift-6.4.3`, add `usr/bin` to `PATH` (or set `SWIFT_BIN`).
+  There is no `llvm-lipo`, `otool`, `install_name_tool`, `vtool` or `dyld_info` — MachPad replaces them with Python + LIEF.
+- **usbmuxd + libimobiledevice tools** (`idevicepair`, `ideviceinfo`, `idevicesyslog`, …).
+  Debian: `apt install usbmuxd libimobiledevice-utils`; Fedora/Bazzite: `dnf install usbmuxd libimobiledevice-utils`.
+  (Debian's usbmuxd is USB-only; see §7.)
+- **Python 3.11+** and a venv:
+  ```bash
+  python3 -m venv ~/ipad-poc/pmd3
+  ~/ipad-poc/pmd3/bin/pip install pymobiledevice3 lief
+  ```
+  (validated with pymobiledevice3 11.81.0 and LIEF 1.0.0).
+- **xtool 1.26+** (<https://github.com/xtool-org/xtool>). Download the `xtool-x86_64.AppImage`; if FUSE is
+  unavailable, `chmod +x xtool-*.AppImage && ./xtool-*.AppImage --appimage-extract` and symlink
+  `squashfs-root/AppRun` as `xtool`.
+- **Xcode 27.x `.xip`** (e.g. Xcode 27.3) from <https://developer.apple.com/download/all/?q=Xcode> — log in with any
+  (free) Apple ID in a browser. Do not unpack it.
+
+## 2. SDKs and device setup
+
+```bash
+# Xcode.xip -> Darwin SDK bundle (iOS + macOS + simulator SDKs and the patched ld64.lld)
+xtool sdk install /path/Xcode_27.3.xip --slim
+xtool sdk status        # -> darwin.artifactbundle installed
+swift sdk list          # -> darwin
+
+# iPad: USB, unlocked, Developer Mode on, "Trust This Computer"
+idevicepair validate
+~/ipad-poc/pmd3/bin/pymobiledevice3 mounter auto-mount          # mount the Developer Disk Image
+~/ipad-poc/pmd3/bin/pymobiledevice3 mounter query-developer-mode-status   # true
+
+# Sign in for signing/installing (free Apple ID works; 2FA; it may ask to revoke an old dev cert)
+xtool auth login        # mode 1 = password / mode 0 = API key (paid)
+```
+
+The SDK lands in `~/.swiftpm/swift-sdks/darwin.artifactbundle` with
+`Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk`,
+`MacOSX.platform/Developer/SDKs/MacOSX.sdk` and `toolset/bin/ld64.lld`.
+
+Notes:
+- `xtool auth`'s anisette server occasionally returns HTTP 503 (`ani.sidestore.io`). Re-run with
+  `XTL_OMNISETTE_URL=https://ani.sidestore.app xtool auth login ...`.
+- A free team can sideload **3 apps** per device (error `ApplicationVerificationFailed … code 3892346913`);
+  uninstall an old test app first: `xtool uninstall --udid <UDID> --usb <bundle-id>`.
+- Profiles expire after 7 days (re-install to renew). `xtool install` **rewrites the bundle id** to
+  `XTL-<TEAM>.<original-id>` — use that when launching.
+- `xtool launch` does not work on Linux (DDI/debugserver unsupported). Use pymobiledevice3:
+  ```bash
+  P=~/ipad-poc/pmd3/bin/pymobiledevice3
+  $P developer dvt launch '<bundle-id>'            # prints the pid
+  $P developer dvt process-id-for-bundle-id <id>
+  $P developer dvt screenshot shot.png
+  idevicesyslog -u <UDID> | grep -E 'PROBE|SHIM'
+  ```
+
+## 3. Environment for `tools-linux/`
+
+`tools-linux/toolchain.py` discovers everything automatically if you keep the layout above. Optional overrides:
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `DARWIN_ARTIFACTBUNDLE` | dir with `toolset/` and `Developer/Platforms/…` | `~/.swiftpm/swift-sdks/darwin.artifactbundle` |
+| `IPHONE_SDK` / `MACOS_SDK` | explicit SDK dirs | derived from the bundle |
+| `SWIFT_BIN` | dir with `clang`, `llvm-nm` | `~/ipad-poc/toolchain/swift-6.4.3/usr/bin`, `/opt/swift-6.4.3/usr/bin`, or `dirname $(which swift)` |
+| `CLANG` / `LLVM_NM` / `LD64_LLD` | explicit tools | from `SWIFT_BIN` / the bundle's `toolset/bin/ld64.lld` |
+
+Always link with the SDK bundle's `toolset/bin/ld64.lld` (a wrapper around `orig/ld64.lld`): the Swift
+toolchain's own `ld64.lld` rejects the Xcode 27 `.tbd` files (`unknown target arm64e.x1-ios`).
+`tools-linux` uses `-Wl,-arch,arm64 -Wl,-platform_version,ios,17.0,27.1` (and `macos,14.0,27.3` for Mac bins).
+
+## 4. Converting an app
+
+```bash
+python3 tools-linux/convert_app.py /path/My.app out/My-ios.app com.example.my --ipa
+```
+
+Options (same semantics as upstream): `--ipa`, `--exclude PATH`, `--allow-network`,
+`--no-controller-replay`, `--no-metal-hud`, `--trace CLASS.SELECTOR`, `--redirect-app-parent HOME_REL`,
+`--report-memory-gb N`, `--bounded-reservations`, `--keep-original LIB`, `--entitlement KEY`,
+`--redirect PATH_PART=HOME_REL`, `--touch-gestures native|map`, `--engine-touch`, `--main-executable NAME`
+(use `Contents/MacOS/NAME` as the bundle main executable when `CFBundleExecutable` is a launcher).
+(`--profile/--identity/--team` of upstream are gone — signing is xtool's job.)
+
+The pipeline:
+
+1. **Layout** — `Contents/` → `out/Mac/Contents`; frameworks flattened to `out/Frameworks`; main executable
+   moved to the bundle root; `Contents/Info.plist` and `_CodeSignature` dropped. `Info.plist` is merged from
+   the Mac plist and `tools-linux/shim/Info-ios.plist` (adds `UIApplicationSceneManifest`, memory/network/
+   trace switches).
+2. **Mach-O** — take the arm64 slice with a small fat parser (no `llvm-lipo`); LIEF retags
+   `LC_BUILD_VERSION` to iOS 17.0 / SDK 27.1 and strips the signature.
+3. **Gap analysis** — parse the iPhoneOS SDK `.tbd` files (`gap.py`), read imports with
+   `lief.MachO.Binary.bindings` (symbol, library, weak), and decide which libraries need a shim or re-export
+   (`AudioUnit → AudioToolbox`, `Cocoa → libShim_AppKit`).
+4. **Classify** — ObjC superclasses come from the MacOSX SDK headers (`objc_classes.py`, `@interface X : Y`);
+   classes not found default to `NSObject`. Functions/data are classified by name heuristics.
+5. **Stubs & shims** — generate ObjC stubs for missing symbols (`resolveInstanceMethod:` logs
+   `SHIM MISSING`), add hand-written overrides from `tools-linux/shim/overrides/`, compile each shim as
+   `libShim_<Name>.dylib` with clang 21 (`-target arm64-apple-ios17.0 -isysroot iPhoneOS.sdk -fobjc-arc`,
+   `-framework Foundation UIKit QuartzCore CoreGraphics Metal GameController`, re-exports, and `compat.c`).
+6. **Load commands** — LIEF rewrites dylib paths (`@rpath/libShim_<Name>.dylib`, iOS system paths, flattened
+   framework paths), adds `LC_RPATH @executable_path/Frameworks` if missing, and re-writes the main binary.
+   LIEF rebuilds `__LINKEDIT` and can leave `LC_SYMTAB.stroff` unaligned, so `align_string_pool` runs again
+   after this write (it grows the unsigned file by 0-7 bytes and updates `__LINKEDIT` when the string pool
+   ends the file).
+7. **IPA** — zip `Payload/<App>.app` into `<out>.ipa` (unsigned). Before packing, the converter turns the
+   Mac `.icns` (`CFBundleIconFile` / `CFBundleIconName`) into PNGs at the bundle root and writes
+   `CFBundleIcons` / `CFBundleIcons~ipad` (needs Pillow in the converter's Python; without it the app still
+   installs, with a blank icon). `xtool install` signs and installs it.
+
+## 5. Build & run the probe (no Mac, from scratch)
+
+```bash
+SWIFT_ROOT=$HOME/toolchain/swift-6.4.3 \
+DARWIN_ARTIFACTBUNDLE=$HOME/.swiftpm/swift-sdks/darwin.artifactbundle \
+bash examples/probe-linux/build.sh          # -> examples/probe-linux/out/MacProbe-unsigned.ipa
+
+yes yes | timeout 150 xtool install --udid <UDID> --usb examples/probe-linux/out/MacProbe-unsigned.ipa
+P=~/ipad-poc/pmd3/bin/pymobiledevice3
+$P developer dvt launch 'XTL-<TEAM>.com.example.macprobe'
+$P developer dvt screenshot probe.png
+idevicesyslog -u <UDID> | grep PROBE
+```
+
+Expected log: `PROBE device OK queue OK layer OK`, `PROBE runtime shader OK`, `PROBE pipeline OK`,
+`PROBE window shown OK`; the screenshot shows a colour-gradient triangle on a pink background.
+
+## 6. Pitfalls (learned the hard way)
+
+- **iOS 27 requires UIScene.** A pre-scene `AppDelegate` window crashes at launch with `EXC_BREAKPOINT`
+  (`___UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption_block_invoke`). Add
+  `UIApplicationSceneManifest` + a `SceneDelegate` (see `examples/hello-uikit/` and the shim's `ShimSceneDelegate`).
+- **No Metal compiler.** The slim SDK bundle has no `metal`/`metallib` tool. Compile MSL at runtime with
+  `newLibraryWithSource:` (what the probe does; `PROBE runtime shader OK`), or fall back to a clear-only pass.
+- **GameController symbols.** Building the AppKit shim needs `-framework GameController`; upstream's
+  `probe/build.sh` omits it and fails with `_GCMouseDidConnectNotification` / `_OBJC_CLASS_$_GCController` undefined.
+- **`compat.c`.** The Swift Linux toolchain has no Darwin compiler-rt; `__isPlatformVersionAtLeast` /
+  `__isOSVersionAtLeast` (referenced by `AppKit_RuntimeHooks.m`) are provided in `tools-linux/shim/compat.c`.
+  Mind the symbol underscores: a C function named `_isPlatformVersionAtLeast` produces `__isPlatformVersionAtLeast`.
+- **AppKit shim is minimal:** root view is black by default; `NSButton`/`NSTextField` are stubs. Use layers
+  (`CATextLayer`, `layer.backgroundColor`) for UI tests; games that render themselves are the real target.
+- **Load-command slack.** If the converter adds `LC_RPATH` to an executable that has little padding before
+  its first section, `xtool` later fails with `insufficient room to write code signature load command`.
+  Build app binaries with `-Wl,-rpath,@executable_path/Frameworks` (then no rpath is added), or ensure slack.
+- **`dyld: mis-aligned LINKEDIT string pool`.** LIEF's rewrite can leave `LC_SYMTAB.stroff` at a non-8-byte
+  offset (seen on a large game: main binary, `libMediaDecoders.Mac.dylib`, `libsteam_api.dylib`). The
+  converter now re-aligns after the LIEF write; for an app converted by an older build, call
+  `macho.align_string_pool` on every Mach-O before re-signing.
+- **Huge IPAs exceed xtool's RAM.** `xtool install`'s uploader (`IPAUploader.upload`) reads the whole signed
+  IPA into memory (`Data(contentsOf:)`). A 30+ GB game fails in `Connecting` with
+  `Cannot allocate memory` even on a 16 GB machine. Workaround used for a large game: while `xtool
+  install` is signing/packaging, hardlink the signed IPA out of
+  `~/.cache/xtool/pid-*/dir-staging-*/staging/app.ipa` (it is deleted when the command exits), then install
+  it with `pymobiledevice3 apps install --streaming <signed.ipa>` (streams zip entries; ~21 min for 31 GB
+  over USB).
+- **Long remote jobs must survive logout.** `setsid`/`nohup` still belong to the logind session scope and
+  are killed on SSH disconnect. Use `systemd-run --user --unit=... --collect --property=StandardOutput=append:...`
+  (or tmux/screen) on the Bazzite box.
+- **xtool install stalls** after `[Installing] 100%` when replacing a still-running app (it usually did
+  install, but the command does not return). Uninstall the old build first and wrap with `timeout 150`.
+- **zip missing** on minimal hosts → `convert_app.py` uses Python's `zipfile`; the example script does too.
+- **anisette 503** → set `XTL_OMNISETTE_URL=https://ani.sidestore.app`.
+- **iPadOS 17.0** is the minimum deployed target; the tests used iPadOS 27.4 (build 24D5036h, ProductType iPad17,3).
+- **Dynamic-library injection needs the bundle.** Under free-team signing the `DYLD_INSERT_LIBRARIES` env
+  var is ignored; a dylib in the app container's `Documents/` fails to `dlopen` with `code signature
+  invalid`. Only a dylib inside the app bundle (in `Frameworks/`, referenced from the main binary via
+  `@rpath` `LC_LOAD_DYLIB`) is loaded. A same-bundle-id mini carrier (main binary + `Frameworks/` + ~7 Mac
+  dylibs, ~33 MB) signs and installs in <4 minutes — far below the ~21 minutes for the full package — and
+  updating it under the same bundle id keeps the data container and saves. The free team's 3 app slots
+  include the test app.
+- **Device /tmp quota (EDQUOT).** `pymobiledevice3 syslog live` without a filter let a game that logs
+  heavily (~5 MB/s of os_log) fill the device's `/tmp` until writes hit `EDQUOT` (Errno 122); from then on
+  every syslog capture came back 0 bytes. Always pass `--match` and cap the run at ≤60 s; after fetching,
+  the file is non-empty and PNG screenshots contain an `IEND` chunk. On 0-byte captures, check the quota
+  first and clear stale directories in the device's `/tmp`.
+- **os_log's default level never reaches syslog.** `os_log(OS_LOG_DEFAULT)` at the default level does not
+  appear in syslog, and `dvt launch --stream` only captures stdout/stderr (NSLog format) — it does not
+  relay os_log from custom subsystems. For collectable logs use
+  `os_log_with_type(OS_LOG_DEFAULT, OS_LOG_TYPE_INFO, "… %{public}@")` or NSLog, and add static start/end
+  markers to verify the channel end-to-end.
+- **MetalFX frame interpolation (prototype in `shim/overrides/MetalFX.m`).** Switch files live in the
+  app's `Documents/` or any subdirectory of `Library/Application Support/` (`mfxfi.txt`; `1`/`on`/
+  `true`/`yes` = ON, default OFF); `mfxblit.txt` selects async (default) / sync blit. On a GPU-heavy
+  title, FI on was slower than FI off at Render Scale 0.5 because the GPU was already saturated, so
+  FI stays OFF by default. The interpolation counter climbs but CAFPS does not (interpolated frames
+  never reach the screen; root cause not identified). Note: `MTLFXTemporalScaler` is an `@protocol`,
+  so `NSClassFromString` returning nil for it is normal — look up the descriptor class instead.
+
+- **Gamepads: a generic GameController → IOHID bridge (`shim/overrides/IOKit.m`, mirrored in
+  `tools-linux/shim/overrides/`).** The bridge implements `IOHIDManagerCreate/Open/ScheduleWithRunLoop/
+  RegisterDeviceMatchingCallback`, `IOHIDDeviceCopyMatchingElements` (21 elements for the scripted test
+  pad: buttons 1..15 plus 6 axes), `IOHIDElementGet*`, `IOHIDValueCreateWithIntegerValue/GetIntegerValue`
+  and `IOHIDDeviceGetProperty` (PrimaryUsagePage/PrimaryUsage, VendorID/ProductID/VersionNumber/Product/
+  Manufacturer/Transport/LocationID/SerialNumber) on top of `GCController`, and — when its observers are
+  installed — does
+  `setenv("SDL_GAMECONTROLLERCONFIG", "03000000362800000100000000000000,OUYA Game Controller,a:b0,b:b1,x:b2,
+  y:b3,leftshoulder:b4,rightshoulder:b5,leftstick:b6,rightstick:b7,start:b8,back:b9,guide:b10,dpup:b11,
+  dpdown:b12,dpleft:b13,dpright:b14,lefttrigger:a2,righttrigger:a5,leftx:a0,lefty:a1,rightx:a3,righty:a4,")`
+  so SDL's controller mapping knows the identity.
+  Without a physical pad, drive the scripted test device through the app container: write `attach` /
+  `detach` / `btn <i> <0|1>` / `axis <i> <val>` to `<bundle>/Documents/shim_pad.txt` and pick it up from the
+  shim's timer (the SDL joystick driver's `SDLJoystick` run loop receives the device-added callback).
+  Verified: a title's SDL (the 2.0.x darwin joystick driver) reaches `matchCb` → `IOHIDDeviceGetProperty` →
+  `IOHIDDeviceCopyMatchingElements` (log `SHIM IOHID copy elements dev#N count=21`).
+  Known limits: some titles do not poll the SDL joystick; in-game gamepad actions may instead go through
+  the Steam stub's `SteamInput/SteamController` vtable (`shim/steam/steam_api_stub.c`) plus an
+  action-name channel at `<bundle>/Documents/shim_ctrl.txt`. Some engines also look for
+  `/<lang>/ControllerMappings.txt` at startup (`SHIM missing file (stat): /en/ControllerMappings.txt`
+  when the file is absent).
+
+- **On-screen virtual gamepad overlay (`shim/overrides/AppKit.m`, shared shim).** With no physical
+  controller connected the shim puts a floating touch overlay over the app window: Back/Start/LB/RB/LT/RT/
+  X/Y/A/B buttons, a d-pad and a left stick. Touches feed the same `ShimHidVirtualPadSet` path the scripted
+  pad uses, so an app sees a gamepad without one. The overlay hides while a `GCController` is connected and
+  returns on disconnect. The left stick uses a **floating origin** (the touch-down point is the centre;
+  deflection = displacement / radius, 6 % dead zone) — the earlier fixed-centre + 12 % dead zone felt dead.
+  Logs go through `SHIMLog`, off unless `Documents/shim_debug.txt` exists. Do **not** leave
+  `Documents/shim_pad.txt` at launch: an app that enumerates HID at startup can crash; attach only once the
+  main menu is up. Click translation (pointer move from the stick, A = left click, B = right click,
+  X = Enter, Y = Esc) drives a title whose gamepad mode stays off.
+
+- **Native touch through an engine's own Pointer events (`--engine-touch`, shared shim).** Apps whose
+  engine already carries a touch manager can be fed the engine's own pointer events instead of NSEvent
+  mouse events. With `--engine-touch` (Info.plist `SHIMTouchPointer`) `ShimHostView` feeds only those
+  events for UITouch — no SDL touch, no touch-to-mouse translation, no UIKit gesture recognisers — and
+  sets `multipleTouchEnabled = YES` (otherwise UIKit reports only the first finger and two-finger pinch
+  never reaches the touch manager). The flag is off by default so other apps keep the old mouse
+  translation.
+
+## 7. Limits and next steps
+
+- A real game needs an **arm64 macOS build** of a copy you own. Intel-only/32-bit, Mono/JIT,
+  DRM/anti-tamper, and store-client checks are out of scope.
+- Free Apple IDs get only free entitlements; `com.apple.developer.kernel.increased-memory-limit` and extended
+  address space need a paid team or pre-set entitlements (large games may need this).
+- Getting a macOS build from Steam: `steamcmd +@sSteamCmdForcePlatformType macos +login <acct> +app_update <id>`
+  or [DepotDownloader](https://github.com/SteamRE/DepotDownloader) `-app <id> -os macos` (needs your own login).
+  MachPad never bundles or decrypts game content.
+- USB is the reliable path. `xtool --network` needs a Wi-Fi-capable `usbmuxd` (e.g. usbmuxd2) and a prior USB
+  pairing; Debian's usbmuxd has no network support.
+- Apple's license restricts use of Xcode and its SDKs to Apple hardware; running them on Linux is a grey area.
+  Use your own devices and copies; do not redistribute IPAs.
+
+## References
+
+- Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`
+- xtool: <https://github.com/xtool-org/xtool>, Linux install: <https://xtool.sh/documentation/xtooldocs/installation-linux>
+- Playport's Linux-only build notes: <https://github.com/playportdev/playport/blob/main/docs/decisions/0002-linux-only-build.md>
+- pymobiledevice3: <https://github.com/doronz88/pymobiledevice3>
+- LIEF: <https://lief.re/>

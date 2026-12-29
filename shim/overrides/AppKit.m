@@ -2,16 +2,39 @@
 // symbols (classes, NSApp, NSApplicationMain) to this library instead of AppKit.
 // Unknown selectors on shim classes are logged once and return 0, so we can see
 // what a real app needs next.
+#import "shimlog.h"
 #import <UIKit/UIKit.h>
+
 #import <GameController/GameController.h>
 #import <sys/mman.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CADisplayLink.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <crt_externs.h>
 #import <mach-o/dyld.h>
+#import <dlfcn.h>
+#import <execinfo.h>
+#import <dlfcn.h>
 
 @class NSWindow, NSView, NSViewController;
+
+static void shim_atexit(void)
+{
+    SHIMLog(@"SHIM atexit called");
+    void *frames[64];
+    int n = backtrace(frames, 64);
+    for (int i = 0; i < n && i < 24; i++) {
+        Dl_info info;
+        const char *fn = "?";
+        if (dladdr(frames[i], &info)) {
+            if (info.dli_sname) fn = info.dli_sname;
+            SHIMLog(@"SHIM atexit frame %d: %s %s +0x%lx", i, info.dli_fname ? info.dli_fname : "?", fn,
+                  (unsigned long)(info.dli_fbase ? (char *)frames[i] - (char *)info.dli_fbase : 0));
+        }
+    }
+}
+__attribute__((constructor)) static void shim_install_atexit(void) { atexit(shim_atexit); }
 
 __attribute__((visibility("default"))) id NSApp = nil;
 __attribute__((visibility("default"))) NSString *const NSApplicationDidFinishLaunchingNotification = @"NSApplicationDidFinishLaunchingNotification";
@@ -19,12 +42,52 @@ __attribute__((visibility("default"))) NSString *const NSApplicationWillFinishLa
 
 static NSMutableArray<NSWindow *> *gWindows;
 static UIViewController *gRootVC;
+static UIWindow *gWindow;
+
+static CGRect ShimScreenBounds(void) {
+    if (gWindow) {
+        CGRect b = gWindow.bounds;
+        if (b.size.width > 0 && b.size.height > 0) return b;
+    }
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        UIWindow *w = ws.keyWindow ?: ws.windows.firstObject;
+        CGRect b = w ? w.bounds : ws.coordinateSpace.bounds;
+        if (b.size.width > 0 && b.size.height > 0) return b;
+    }
+    CGRect b = UIScreen.mainScreen.bounds;
+    if (b.size.width > 0 && b.size.height > 0) return b;
+    return CGRectMake(0, 0, 1376, 1032);
+}
+
+// Mac applications expect a point-based screen whose backing store is scaled by
+// backingScaleFactor.  The game instead sizes its renderer and UI from the
+// display mode: with a 2752x2064 pixel display it wants to lay out in those
+// same units (scale = displayModeWidth / NSScreen.frame.width must be 1).
+// Keep the UIKit host view in points (1376x1032) and expose the pixel-sized
+// coordinate space to the game; touch coordinates are multiplied by the same
+// display scale before being delivered as AppKit events.
+static CGFloat ShimDisplayScale(void) {
+    if (gRootVC) {
+        CGFloat s = gRootVC.view.traitCollection.displayScale;
+        if (s > 0) return s;
+    }
+    CGFloat s = UIScreen.mainScreen.scale;
+    return s > 0 ? s : 2.0;
+}
+
+static CGRect ShimLogicalScreenBounds(void) {
+    CGRect b = ShimScreenBounds();
+    CGFloat s = ShimDisplayScale();
+    return CGRectMake(0, 0, b.size.width * s, b.size.height * s);
+}
 
 static id ShimMissing(id self, SEL _cmd, ...) { return nil; }
 static id ShimMissingInit(id self, SEL _cmd, ...) { return self; }  // a nil init would drop the object
 
 static BOOL ShimResolve(Class cls, SEL sel, BOOL isClass) {
-    NSLog(@"SHIM MISSING %c[%@ %@]", isClass ? '+' : '-', NSStringFromClass(cls), NSStringFromSelector(sel));
+    SHIMLog(@"SHIM MISSING %c[%@ %@]", isClass ? '+' : '-', NSStringFromClass(cls), NSStringFromSelector(sel));
     BOOL init = !isClass && [NSStringFromSelector(sel) hasPrefix:@"init"];
     class_addMethod(isClass ? object_getClass(cls) : cls, sel, (IMP)(init ? ShimMissingInit : ShimMissing), "@@:");
     return YES;
@@ -37,8 +100,11 @@ static BOOL ShimResolve(Class cls, SEL sel, BOOL isClass) {
 // MARK: NSEvent
 
 typedef NS_ENUM(NSUInteger, NSEventType) {
-    NSEventTypeLeftMouseDown = 1, NSEventTypeLeftMouseUp = 2, NSEventTypeMouseMoved = 5, NSEventTypeLeftMouseDragged = 6,
-    NSEventTypeKeyDown = 10, NSEventTypeKeyUp = 11, NSEventTypeFlagsChanged = 12, NSEventTypeScrollWheel = 22,
+    NSEventTypeLeftMouseDown = 1, NSEventTypeLeftMouseUp = 2, NSEventTypeRightMouseDown = 3, NSEventTypeRightMouseUp = 4,
+    NSEventTypeMouseMoved = 5, NSEventTypeLeftMouseDragged = 6, NSEventTypeRightMouseDragged = 7,
+    NSEventTypeKeyDown = 10, NSEventTypeKeyUp = 11, NSEventTypeFlagsChanged = 12,
+    NSEventTypeRotate = 18, NSEventTypeScrollWheel = 22,
+    NSEventTypeMagnify = 30, NSEventTypeSmartMagnify = 32,
 };
 
 @interface NSEvent : NSObject
@@ -52,6 +118,8 @@ typedef NS_ENUM(NSUInteger, NSEventType) {
 @property (copy) NSString *characters, *charactersIgnoringModifiers;
 @property BOOL isARepeat, hasPreciseScrollingDeltas;
 @property CGFloat scrollingDeltaX, scrollingDeltaY, deltaX, deltaY;
+@property CGFloat magnification;
+@property float rotation;
 @property NSUInteger phase, momentumPhase;
 @end
 
@@ -132,7 +200,7 @@ static void ShimAddObserver(NSNotificationCenter *self, SEL _cmd, id observer, S
     if ([name isEqualToString:@"NSWindowDidBecomeKeyNotification"] || [name isEqualToString:@"NSWindowDidBecomeMainNotification"]) sender = w;
     else if ([name isEqualToString:@"NSApplicationDidBecomeActiveNotification"]) sender = NSApp;
     if (!sender || (object && object != sender)) return;
-    NSLog(@"SHIM late observer for %@: delivering current state", name);
+    SHIMLog(@"SHIM late observer for %@: delivering current state", name);
     __weak id weakObserver = observer;
     dispatch_async(dispatch_get_main_queue(), ^{
         id o = weakObserver;
@@ -151,10 +219,11 @@ __attribute__((constructor)) static void HookLateObservers(void) {
 @implementation NSResponder
 SHIM_RESOLVE
 // Unhandled events go up the responder chain (view -> superview -> window), as in AppKit.
-#define SHIM_FORWARD(sel) - (void)sel(NSEvent *)e { [self.nextResponder sel e]; }
+#define SHIM_FORWARD(sel) - (void)sel(NSEvent *)e { SHIMLog(@"SHIM fwd %s from=%@ to=%@ resp=%d", #sel, NSStringFromClass([self class]), NSStringFromClass([self.nextResponder class]), (int)[self.nextResponder respondsToSelector:@selector(sel)]); [self.nextResponder sel e]; }
 SHIM_FORWARD(mouseDown:) SHIM_FORWARD(mouseUp:) SHIM_FORWARD(mouseDragged:) SHIM_FORWARD(mouseMoved:)
 SHIM_FORWARD(scrollWheel:) SHIM_FORWARD(keyDown:) SHIM_FORWARD(keyUp:) SHIM_FORWARD(flagsChanged:)
-SHIM_FORWARD(rightMouseDown:) SHIM_FORWARD(rightMouseUp:)
+SHIM_FORWARD(rightMouseDown:) SHIM_FORWARD(rightMouseUp:) SHIM_FORWARD(rightMouseDragged:)
+SHIM_FORWARD(magnifyWithEvent:) SHIM_FORWARD(rotateWithEvent:) SHIM_FORWARD(smartMagnifyWithEvent:)
 - (BOOL)acceptsFirstResponder { return NO; }
 - (BOOL)becomeFirstResponder { return YES; }
 - (BOOL)resignFirstResponder { return YES; }
@@ -162,9 +231,53 @@ SHIM_FORWARD(rightMouseDown:) SHIM_FORWARD(rightMouseUp:)
 
 static void ShimDispatch(NSEvent *e);
 
-@interface ShimHostView : UIView
+// Per-app touch compatibility selected by convert_app.py --touch-gestures map.
+// "map" games zoom with the mouse wheel and pan with a left-button drag, so map pinch
+// to the wheel and a two-finger drag to a left-button drag.  The default mode
+// emits the standard AppKit magnify/rotate/smart-magnify events instead.
+static BOOL ShimTouchMapMode(void) {
+    static BOOL map;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        id value = [NSBundle.mainBundle objectForInfoDictionaryKey:@"SHIMTouchGestures"];
+        map = [value isKindOfClass:NSString.class] && [value isEqualToString:@"map"];
+    });
+    return map;
+}
+
+// Opt-in engine pointer touch (convert_app.py --engine-touch, plist SHIMTouchPointer).
+// An app's own input dispatcher may already know touch: it owns a touch manager and
+// takes pointer events (types 35/34/36).  Feed it those from UITouch and leave
+// UIKit's mouse/gesture translation out of the way; the app's UI and touch manager
+// then run their native touch branches.  Off by default so apps without such a
+// dispatcher keep the old mouse translation.
+static BOOL ShimTouchPointerMode(void) {
+    static BOOL on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        id value = [NSBundle.mainBundle objectForInfoDictionaryKey:@"SHIMTouchPointer"];
+        on = [value isKindOfClass:NSNumber.class] ? [value boolValue]
+           : ([value isKindOfClass:NSString.class] && [value length] > 0 && ![value isEqualToString:@"0"]);
+    });
+    return on;
+}
+
+@interface ShimHostView : UIView <UIGestureRecognizerDelegate>
 @property (weak) NSView *nsView;
 @property BOOL pointerInside;
+@property (nonatomic) BOOL longPressFired;  // set while a hold's right click stands in for this touch's left press
+@property (nonatomic) BOOL leftDown;
+@property (nonatomic) NSUInteger touchCount;
+@property (nonatomic) BOOL multiTouch;
+@property (nonatomic) BOOL pinching;
+@property (nonatomic) BOOL rotating;
+@property (nonatomic) BOOL panActive;
+@property (nonatomic) BOOL panDown;
+@property (nonatomic) CGFloat lastPinchScale;
+@property (nonatomic) CGFloat lastRotation;
+- (void)shimPtrFlushUndecided:(BOOL)heldOnly;
+- (void)shimPtrTapAt:(CGPoint)p tapCount:(NSUInteger)tapCount;
+- (void)shimPtrFeedTouch:(void *)key phase:(int)phase at:(CGPoint)p tapCount:(NSUInteger)tapCount;
 @end
 
 @interface NSView : NSResponder
@@ -189,6 +302,15 @@ SHIM_RESOLVE
 }
 - (instancetype)init { return [self initWithFrame:CGRectZero]; }
 - (CGRect)bounds { return CGRectMake(0, 0, _frame.size.width, _frame.size.height); }
+// NSView frames are in the game's logical (pixel-sized) coordinate space,
+// while the backing UIKit host view stays in screen points.
+- (void)setFrame:(CGRect)frame {
+    _frame = frame;
+    if (_hostView.superview) {
+        CGFloat s = ShimDisplayScale();
+        _hostView.frame = CGRectMake(frame.origin.x / s, frame.origin.y / s, frame.size.width / s, frame.size.height / s);
+    }
+}
 - (void)setLayer:(CALayer *)layer {
     [_layer removeFromSuperlayer];
     _layer = layer;
@@ -217,6 +339,8 @@ SHIM_RESOLVE
     [_shimSubviews addObject:v];
     v.superview = self;
     v.hostView.userInteractionEnabled = NO;  // touches stay with the window's host view
+    CGFloat s = ShimDisplayScale();
+    v.hostView.frame = CGRectMake(v.frame.origin.x / s, v.frame.origin.y / s, v.frame.size.width / s, v.frame.size.height / s);
     [_hostView addSubview:v.hostView];
 }
 - (void)removeFromSuperview {
@@ -265,10 +389,151 @@ SHIM_RESOLVE
 - (void)loadView {}
 @end
 
+
+#pragma mark - SDL touch injection: feed the engine's own SDL touch subsystem with real UITouch data
+#define SHIM_SDL_TOUCH_ID 0x5344494CULL   /* our own touch device id (not SDL_MOUSE_TOUCHID) */
+static int shimSdlTouchDeviceAdded;
+static void ShimSDLTouchEmit(int phase, float x, float y, long long fid)   /* 0=down 1=move 2=up */
+{
+    uintptr_t hdr = (uintptr_t)_dyld_get_image_header(0);
+    if (!hdr) return;
+    typedef int (*ShimAddFn)(long long, int, const char *);
+    typedef int (*ShimTouchFn)(long long, long long, void *, int, float, float, float);
+    typedef int (*ShimMotionFn)(long long, long long, void *, float, float, float);
+    ShimAddFn add = (ShimAddFn)(hdr + 0x40ade8UL);            /* SDL_AddTouch */
+    ShimTouchFn touch = (ShimTouchFn)(hdr + 0x40aeecUL);      /* SDL_SendTouch */
+    ShimMotionFn motion = (ShimMotionFn)(hdr + 0x40b30cUL);   /* SDL_SendTouchMotion */
+    if (!shimSdlTouchDeviceAdded) {
+        shimSdlTouchDeviceAdded = 1;
+        int r = add((long long)SHIM_SDL_TOUCH_ID, 0 /* SDL_TOUCH_DEVICE_DIRECT */, "shim-uitouch");
+        SHIMLog(@"SHIM sdl touch device added rc=%d", r);
+    }
+    int rc;
+    if (phase == 0) rc = touch((long long)SHIM_SDL_TOUCH_ID, fid, NULL, 1, x, y, 1.0f);
+    else if (phase == 1) rc = motion((long long)SHIM_SDL_TOUCH_ID, fid, NULL, x, y, 1.0f);
+    else rc = touch((long long)SHIM_SDL_TOUCH_ID, fid, NULL, 0, x, y, 0.0f);
+    SHIMLog(@"SHIM sdl touch phase=%d x=%.3f y=%.3f rc=%d", phase, x, y, rc);
+}
+static void ShimSDLTouchFeed(UITouch *t, UIView *v, int phase)   /* 0=down 1=move 2=up */
+{
+    CGPoint p = [t locationInView:v];
+    CGSize sz = v.bounds.size;
+    if (sz.width <= 0 || sz.height <= 0) return;
+    ShimSDLTouchEmit(phase, (float)(p.x / sz.width), (float)(p.y / sz.height), (long long)(uintptr_t)t);
+}
+
+// ---------------------------------------------------------------------------
+// Native touch: feed an app's own pointer events (35 down / 34 update / 36 up)
+// into its input dispatcher, so its touch managers and native touch UI branches
+// run as they do on the iPad build. Offsets are from the main image base (arm64
+// executable) for one engine build:
+//   dispatcher  image+0xaf4e1c   f(void *uiManager, void *event)
+//   uiManager   *(void**)(image+0xd403ca8)
+//   touch count *(uint32_t*)(image+0xd405088)
+//   event       0x24 bytes: int16 x@0, int16 y@2, int32 touchId@4,
+//               float normX@0x18, float normY@0x1c, uint8 type@0x20
+// ---------------------------------------------------------------------------
+static void *gShimPtrTouches[8];
+static int gShimPtrIds[8];
+static int gShimPtrNextId = 1;
+static int ShimPointerTouchId(void *t, int release) {
+    for (int i = 0; i < 8; i++) {
+        if (gShimPtrTouches[i] == t) {
+            int id = gShimPtrIds[i];
+            if (release) { gShimPtrTouches[i] = nil; gShimPtrIds[i] = 0; }
+            return id;
+        }
+    }
+    if (release) return -1;
+    for (int i = 0; i < 8; i++) {
+        if (!gShimPtrTouches[i]) {
+            gShimPtrTouches[i] = t;
+            gShimPtrIds[i] = gShimPtrNextId++;
+            if (gShimPtrNextId <= 0 || gShimPtrNextId > 0x7ffff0) gShimPtrNextId = 1;
+            return gShimPtrIds[i];
+        }
+    }
+    return -1;
+}
+static void ShimNativePointerEvent(int type, int touchId, float nx, float ny) {
+    uintptr_t base = (uintptr_t)_dyld_get_image_header(0);
+    if (!base) return;
+    void *ui = *(void **)(base + 0xd403ca8UL);
+    if (!ui) { SHIMLog(@"SHIM ptr: no uiManager"); return; }
+    uintptr_t vt = *(uintptr_t *)ui;
+    uintptr_t expect = base + 0x1b199f0UL;
+    if (vt != expect) {
+        SHIMLog(@"SHIM ptr: uiManager vtable mismatch got=%p want=%p", (void *)vt, (void *)expect);
+        return;
+    }
+    CGRect sb = ShimLogicalScreenBounds();
+    if (sb.size.width <= 0 || sb.size.height <= 0) return;
+    CGFloat sc = ShimDisplayScale();
+    if (sc <= 0) sc = 1;
+    float wpt = (float)(sb.size.width / sc), hpt = (float)(sb.size.height / sc);
+    int px = (int)(nx * wpt + 0.5f);
+    int py = (int)(ny * hpt + 0.5f);
+    unsigned char ev[0x30];
+    memset(ev, 0, sizeof ev);
+    *(int16_t *)(ev + 0x00) = (int16_t)px;         /* window points, top-left, y down */
+    *(int16_t *)(ev + 0x02) = (int16_t)py;
+    *(int32_t *)(ev + 0x04) = touchId;
+    *(float *)(ev + 0x18) = 2.0f * nx - 1.0f;      /* engine-normalized -1..1, y up */
+    *(float *)(ev + 0x1c) = 1.0f - 2.0f * ny;
+    ev[0x20] = (unsigned char)type;
+    unsigned countBefore = *(uint32_t *)(base + 0xd405088UL);
+    float *mpos = (float *)((char *)ui + 0x2255cUL);
+    float oldx = mpos[0], oldy = mpos[1];
+    void (*disp)(void *, void *) = (void (*)(void *, void *))(base + 0xaf4e1cUL);
+    disp(ui, ev);
+    unsigned countAfter = *(uint32_t *)(base + 0xd405088UL);
+    SHIMLog(@"SHIM ptr type=%d id=%d n=(%.3f,%.3f) pt=(%d,%d) count %u->%u mpos(%.3f,%.3f)->(%.3f,%.3f)",
+            type, touchId, nx, ny, px, py, countBefore, countAfter, oldx, oldy, mpos[0], mpos[1]);
+}
+static void ShimNativeTouchFeedAt(void *t, UIView *v, int phase, CGPoint p) {   /* 0=down 1=move 2=up */
+    CGSize sz = v.bounds.size;
+    if (sz.width <= 0 || sz.height <= 0) return;
+    float nx = (float)(p.x / sz.width);
+    float ny = (float)(p.y / sz.height);
+    int id = ShimPointerTouchId(t, phase == 2);
+    if (id < 0) id = (int)((uintptr_t)t & 0x7fffff);
+    ShimNativePointerEvent(phase == 0 ? 35 : (phase == 1 ? 34 : 36), id, nx, ny);
+}
+// ---- pointer-mode tap classification ------------------------------------
+// Pointer-up on a menu button that opens a popup screen can crash the Mac
+// build's pointer UI path (the screen's init walks into a null singleton),
+// while the NSEvent mouse path opens it fine.  So a tap (short hold, no travel,
+// one finger) is replayed as mouse events, exactly like the old translation;
+// a drag, a second finger or a hold feeds the app's own pointer events
+// (touch manager + native UI input, which is what the main view needs).
+#define SHIM_PTR_MAX 10
+typedef struct {
+    void *touch;
+    CGPoint start, last;
+    CFTimeInterval t0;
+    int state;          /* 0 undecided, 1 pointer stream */
+} ShimPtrTrack;
+static ShimPtrTrack gShimPtrTrack[SHIM_PTR_MAX];
+static ShimPtrTrack *ShimPtrFind(void *t) {
+    for (int i = 0; i < SHIM_PTR_MAX; i++) if (gShimPtrTrack[i].touch == t) return &gShimPtrTrack[i];
+    return NULL;
+}
+static ShimPtrTrack *ShimPtrAdd(void *t, CGPoint p) {
+    for (int i = 0; i < SHIM_PTR_MAX; i++) if (!gShimPtrTrack[i].touch) {
+        gShimPtrTrack[i].touch = t; gShimPtrTrack[i].start = p; gShimPtrTrack[i].last = p;
+        gShimPtrTrack[i].t0 = CFAbsoluteTimeGetCurrent(); gShimPtrTrack[i].state = 0;
+        return &gShimPtrTrack[i];
+    }
+    return NULL;
+}
+static void ShimPtrDrop(ShimPtrTrack *k) { if (k) memset(k, 0, sizeof *k); }
+
 @implementation ShimHostView
 - (void)layoutSubviews {
     [super layoutSubviews];
-    self.nsView.frame = self.bounds;
+    CGFloat s = self.traitCollection.displayScale;
+    if (s <= 0) s = 2.0;
+    self.nsView.frame = CGRectMake(0, 0, self.bounds.size.width * s, self.bounds.size.height * s);
     for (CALayer *l in self.layer.sublayers) {
         l.frame = self.bounds;
         l.contentsScale = self.traitCollection.displayScale;
@@ -277,7 +542,9 @@ SHIM_RESOLVE
 - (NSEvent *)eventOfType:(NSEventType)type at:(CGPoint)p {
     NSEvent *e = [NSEvent new];
     e.type = type;
-    e.locationInWindow = CGPointMake(p.x, self.bounds.size.height - p.y);  // AppKit origin is bottom-left
+    CGFloat s = self.traitCollection.displayScale;
+    if (s <= 0) s = 2.0;
+    e.locationInWindow = CGPointMake(p.x * s, (self.bounds.size.height - p.y) * s);  // AppKit origin is bottom-left
     gMouse = e.locationInWindow;
     e.timestamp = NSProcessInfo.processInfo.systemUptime;
     e.window = self.nsView.window;
@@ -299,37 +566,329 @@ SHIM_RESOLVE
     e.clickCount = MAX(1, t.tapCount);
     ShimDispatch(e);
 }
+- (void)shimPtrFlushUndecided:(BOOL)heldOnly {
+    for (int i = 0; i < SHIM_PTR_MAX; i++) {
+        ShimPtrTrack *k = &gShimPtrTrack[i];
+        if (!k->touch || k->state != 0) continue;
+        if (heldOnly && (CFAbsoluteTimeGetCurrent() - k->t0) < 0.40) continue;
+        k->state = 1;
+        ShimNativeTouchFeedAt(k->touch, self, 0, k->start);
+    }
+}
+- (void)shimPtrTapAt:(CGPoint)p tapCount:(NSUInteger)tapCount {
+    if (!self.pointerInside) {
+        self.pointerInside = YES;
+        NSEvent *enter = [self eventOfType:8 /* NSEventTypeMouseEntered */ at:p];
+        if ([self.nsView respondsToSelector:@selector(mouseEntered:)]) [self.nsView performSelector:@selector(mouseEntered:) withObject:enter];
+    }
+    ShimDispatch([self eventOfType:NSEventTypeMouseMoved at:p]);
+    NSEvent *d = [self eventOfType:NSEventTypeLeftMouseDown at:p];
+    d.clickCount = MAX(1, tapCount);
+    ShimDispatch(d);
+    NSEvent *u = [self eventOfType:NSEventTypeLeftMouseUp at:p];
+    u.clickCount = MAX(1, tapCount);
+    ShimDispatch(u);
+}
+- (void)shimPtrFeedTouch:(void *)key phase:(int)phase at:(CGPoint)p tapCount:(NSUInteger)tapCount {
+    switch (phase) {
+    case 0: {
+        ShimPtrTrack *k = ShimPtrFind(key);
+        if (!k) k = ShimPtrAdd(key, p);
+        if (!k) { ShimNativeTouchFeedAt(key, self, 0, p); return; }
+        k->start = p; k->last = p; k->t0 = CFAbsoluteTimeGetCurrent(); k->state = 0;
+        int active = 0;
+        for (int i = 0; i < SHIM_PTR_MAX; i++) if (gShimPtrTrack[i].touch) active++;
+        if (active >= 2) [self shimPtrFlushUndecided:NO];   // second finger: a gesture, not a tap
+        __weak ShimHostView *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            ShimHostView *s = weakSelf;
+            if (s) [s shimPtrFlushUndecided:YES];           // a hold is not a tap either
+        });
+        break;
+    }
+    case 1: {
+        ShimPtrTrack *k = ShimPtrFind(key);
+        if (!k) { ShimNativeTouchFeedAt(key, self, 1, p); return; }
+        k->last = p;
+        if (k->state == 0) {
+            CGFloat dx = p.x - k->start.x, dy = p.y - k->start.y;
+            if (dx * dx + dy * dy > 12.0 * 12.0) {          // a drag: pointer stream from the start point
+                k->state = 1;
+                ShimNativeTouchFeedAt(key, self, 0, k->start);
+                ShimNativeTouchFeedAt(key, self, 1, p);
+            }
+        } else {
+            ShimNativeTouchFeedAt(key, self, 1, p);
+        }
+        break;
+    }
+    case 2: {
+        ShimPtrTrack *k = ShimPtrFind(key);
+        if (!k) { ShimNativeTouchFeedAt(key, self, 2, p); return; }
+        if (k->state == 1) ShimNativeTouchFeedAt(key, self, 2, p);
+        else [self shimPtrTapAt:p tapCount:tapCount];
+        ShimPtrDrop(k);
+        break;
+    }
+    default: {
+        ShimPtrTrack *k = ShimPtrFind(key);
+        if (!k) return;
+        if (k->state == 1) ShimNativeTouchFeedAt(key, self, 2, k->last);
+        ShimPtrDrop(k);
+        break;
+    }
+    }
+}
 - (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
-    static int n; if (n++ < 3) NSLog(@"SHIM touch began (%d)", n);
+    if (ShimTouchPointerMode()) {
+        for (UITouch *tt in t) [self shimPtrFeedTouch:(void *)tt phase:0 at:[tt locationInView:self] tapCount:tt.tapCount];
+        return;
+    }
+    static int n; if (n++ < 3) SHIMLog(@"SHIM touch began (%d)", n);
+    for (UITouch *tt in t) ShimSDLTouchFeed(tt, self, 0);
+    self.touchCount += t.count;
+    if (self.touchCount >= 2) {
+        // A second finger belongs to a multi-touch gesture: end the left press
+        // started by the first finger and leave mouse events to the gestures.
+        self.multiTouch = YES;
+        if (self.leftDown) {
+            self.leftDown = NO;
+            [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t];
+        }
+        return;
+    }
+    self.multiTouch = NO;
+    self.longPressFired = NO;  // a new touch never inherits the previous hold's suppression
+    self.leftDown = YES;
     [self send:@selector(mouseDown:) type:NSEventTypeLeftMouseDown touches:t];
 }
-- (void)touchesMoved:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self send:@selector(mouseDragged:) type:NSEventTypeLeftMouseDragged touches:t]; }
-- (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t]; }
-- (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t]; }
+- (void)touchesMoved:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    if (ShimTouchPointerMode()) {
+        for (UITouch *tt in t) [self shimPtrFeedTouch:(void *)tt phase:1 at:[tt locationInView:self] tapCount:tt.tapCount];
+        return;
+    }
+    for (UITouch *tt in t) ShimSDLTouchFeed(tt, self, 1);
+    if (self.multiTouch || self.touchCount >= 2) return;
+    if (self.longPressFired) return;  // after the synthesized right click, sliding must not drag the map
+    [self send:@selector(mouseMoved:) type:NSEventTypeMouseMoved touches:t];  // SDL's Cocoa listener handles mouseMoved; dragged events did not reach the game
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    if (ShimTouchPointerMode()) {
+        for (UITouch *tt in t) [self shimPtrFeedTouch:(void *)tt phase:2 at:[tt locationInView:self] tapCount:tt.tapCount];
+        return;
+    }
+    for (UITouch *tt in t) ShimSDLTouchFeed(tt, self, 2);
+    self.touchCount = (self.touchCount > t.count) ? self.touchCount - t.count : 0;
+    if (self.multiTouch) {
+        if (self.touchCount == 0) self.multiTouch = NO;
+        return;
+    }
+    if (self.longPressFired) { self.longPressFired = NO; return; }  // the hold already closed the left button
+    if (self.leftDown) {
+        self.leftDown = NO;
+        [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t];
+    }
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    if (ShimTouchPointerMode()) {
+        for (UITouch *tt in t) [self shimPtrFeedTouch:(void *)tt phase:3 at:[tt locationInView:self] tapCount:tt.tapCount];
+        return;
+    }
+    for (UITouch *tt in t) ShimSDLTouchFeed(tt, self, 2);
+    self.touchCount = (self.touchCount > t.count) ? self.touchCount - t.count : 0;
+    if (self.multiTouch) {
+        if (self.touchCount == 0) self.multiTouch = NO;
+        return;
+    }
+    if (self.longPressFired) { self.longPressFired = NO; self.leftDown = NO; return; }
+    if (self.leftDown) {
+        self.leftDown = NO;
+        [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t];
+    }
+}
 
 - (void)didMoveToWindow {
     [super didMoveToWindow];
     if (self.gestureRecognizers.count) return;
+    if (ShimTouchPointerMode()) {
+        // the touch manager needs every finger: a UIView only reports more
+        // than one touch when multipleTouchEnabled is set
+        self.multipleTouchEnabled = YES;
+        return;
+    }  // touches go to the engine's Pointer events; no UIKit gesture translation
     // two-finger drag, trackpad and mouse wheel -> scroll wheel
     UIPanGestureRecognizer *scroll = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(scroll:)];
     scroll.minimumNumberOfTouches = 2;
     scroll.allowedScrollTypesMask = UIScrollTypeMaskAll;
     scroll.cancelsTouchesInView = NO;
+    scroll.delaysTouchesBegan = NO;
+    scroll.delaysTouchesEnded = NO;
+    scroll.delegate = self;
     [self addGestureRecognizer:scroll];
+    // pinch and rotation -> AppKit trackpad gesture events (or the map-game
+    // compatibility mapping when SHIMTouchGestures is "map")
+    UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(pinch:)];
+    pinch.cancelsTouchesInView = NO;
+    pinch.delaysTouchesBegan = NO;
+    pinch.delaysTouchesEnded = NO;
+    pinch.delegate = self;
+    [self addGestureRecognizer:pinch];
+    UIRotationGestureRecognizer *rotate = [[UIRotationGestureRecognizer alloc] initWithTarget:self action:@selector(rotate:)];
+    rotate.cancelsTouchesInView = NO;
+    rotate.delaysTouchesBegan = NO;
+    rotate.delaysTouchesEnded = NO;
+    rotate.delegate = self;
+    [self addGestureRecognizer:rotate];
+    // two-finger double tap -> explicit smart magnify (used by apps that do not
+    // implement the pinch event)
+    UITapGestureRecognizer *smart = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(smartMagnify:)];
+    smart.numberOfTapsRequired = 2;
+    smart.numberOfTouchesRequired = 2;
+    smart.cancelsTouchesInView = NO;
+    smart.delaysTouchesBegan = NO;
+    smart.delaysTouchesEnded = NO;
+    smart.delegate = self;
+    [self addGestureRecognizer:smart];
     // mouse/trackpad pointer hover -> mouseMoved
     [self addGestureRecognizer:[[UIHoverGestureRecognizer alloc] initWithTarget:self action:@selector(hover:)]];
+    // one-finger hold -> right click
+    UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(shimLongPress:)];
+    hold.minimumPressDuration = 0.55;
+    hold.allowableMovement = 10;
+    hold.numberOfTouchesRequired = 1;
+    hold.cancelsTouchesInView = NO;  // touches keep flowing; touchesEnded stays the only other left-up source
+    [self addGestureRecognizer:hold];
 }
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)otherGestureRecognizer {
+    // pinch, rotation and the two-finger pan often start together.
+    if ([gestureRecognizer isKindOfClass:UITapGestureRecognizer.class] ||
+        [otherGestureRecognizer isKindOfClass:UITapGestureRecognizer.class]) return NO;
+    return YES;
+}
+
+- (void)endPanAt:(CGPoint)p {
+    if (!self.panActive) return;
+    self.panActive = NO;
+    if (!self.panDown) return;
+    self.panDown = NO;
+    NSEvent *e = [self eventOfType:NSEventTypeLeftMouseUp at:p];
+    ShimDispatch(e);
+}
+
 - (void)scroll:(UIPanGestureRecognizer *)g {
-    CGPoint d = [g translationInView:self];
+    CGPoint loc = [g locationInView:self];
     [g setTranslation:CGPointZero inView:self];
-    NSEvent *e = [self eventOfType:NSEventTypeScrollWheel at:[g locationInView:self]];
-    e.scrollingDeltaX = e.deltaX = d.x / 4;
-    e.scrollingDeltaY = e.deltaY = d.y / 4;
+    if (self.pinching || self.rotating) {
+        [self endPanAt:loc];
+        return;
+    }
+    if (ShimTouchMapMode()) {
+        if (g.state == UIGestureRecognizerStateBegan) {
+            // do not send mouseDown until the pan really moves: a pinch that
+            // begins at the same moment must not become a click at the pinch point
+            self.panActive = YES;
+            self.panDown = NO;
+        } else if (g.state == UIGestureRecognizerStateChanged) {
+            if (self.panActive) {
+                if (!self.panDown) {
+                    self.panDown = YES;
+                    NSEvent *down = [self eventOfType:NSEventTypeLeftMouseDown at:loc];
+                    down.clickCount = 1;
+                    ShimDispatch(down);
+                }
+                NSEvent *e = [self eventOfType:NSEventTypeLeftMouseDragged at:loc];
+                ShimDispatch(e);
+            }
+        } else if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed) {
+            [self endPanAt:loc];
+        }
+        return;
+    }
+    CGPoint d = [g translationInView:self];
+    NSEvent *e = [self eventOfType:NSEventTypeScrollWheel at:loc];
+    CGFloat s = self.traitCollection.displayScale;
+    if (s <= 0) s = 2.0;
+    e.scrollingDeltaX = e.deltaX = d.x * s / 4;
+    e.scrollingDeltaY = e.deltaY = d.y * s / 4;
     e.hasPreciseScrollingDeltas = YES;
     ShimDispatch(e);
 }
+
+- (void)pinch:(UIPinchGestureRecognizer *)g {
+    CGPoint p = [g locationInView:self];
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.pinching = YES;
+        self.lastPinchScale = g.scale;
+        [self endPanAt:p];
+        return;
+    }
+    CGFloat delta = g.scale - self.lastPinchScale;
+    self.lastPinchScale = g.scale;
+    if (delta != 0.0) {
+        if (ShimTouchMapMode()) {
+            NSEvent *e = [self eventOfType:NSEventTypeScrollWheel at:p];
+            e.scrollingDeltaX = e.deltaX = 0;
+            e.scrollingDeltaY = e.deltaY = delta * 80.0;
+            e.hasPreciseScrollingDeltas = YES;
+            ShimDispatch(e);
+        } else {
+            NSEvent *e = [self eventOfType:NSEventTypeMagnify at:p];
+            e.magnification = delta;
+            ShimDispatch(e);
+        }
+    }
+    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed)
+        self.pinching = NO;
+}
+
+- (void)rotate:(UIRotationGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.rotating = YES;
+        self.lastRotation = g.rotation;
+        [self endPanAt:[g locationInView:self]];
+        return;
+    }
+    CGFloat delta = (g.rotation - self.lastRotation) * 180.0 / M_PI;
+    self.lastRotation = g.rotation;
+    if (delta != 0.0) {
+        NSEvent *e = [self eventOfType:NSEventTypeRotate at:[g locationInView:self]];
+        e.rotation = (float)delta;
+        ShimDispatch(e);
+    }
+    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled || g.state == UIGestureRecognizerStateFailed)
+        self.rotating = NO;
+}
+
+- (void)smartMagnify:(UITapGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateEnded) return;
+    ShimDispatch([self eventOfType:NSEventTypeSmartMagnify at:[g locationInView:self]]);
+}
 - (void)hover:(UIHoverGestureRecognizer *)g {
     ShimDispatch([self eventOfType:NSEventTypeMouseMoved at:[g locationInView:self]]);
+}
+- (void)shimLongPress:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan) return;
+    if (g.numberOfTouches != 1) return;  // a second finger belongs to scrolling, never to the right click
+    CGPoint p = [g locationInView:self];
+    self.longPressFired = YES;
+    SHIMLog(@"SHIM long-press right click at %.1f,%.1f", p.x, p.y);
+    // close the left press touchesBegan started, then fire a full right click at the hold point
+    if (self.leftDown) {
+        self.leftDown = NO;
+        NSEvent *e = [self eventOfType:NSEventTypeLeftMouseUp at:p];
+        e.clickCount = 1;
+        ShimDispatch(e);
+    }
+    NSEvent *e;
+    e = [self eventOfType:NSEventTypeRightMouseDown at:p];
+    e.clickCount = 1;
+    e.buttonNumber = 1;  // AppKit reports the right button as button 1
+    ShimDispatch(e);
+    e = [self eventOfType:NSEventTypeRightMouseUp at:p];
+    e.clickCount = 1;
+    e.buttonNumber = 1;
+    ShimDispatch(e);
 }
 @end
 
@@ -363,23 +922,88 @@ static void ShimNotify(NSWindow *w, NSString *name) {
     [NSNotificationCenter.defaultCenter postNotification:n];
 }
 
+
+// Diagnostic (temporary): log SDL's Cocoa_WindowListener entries.
+extern BOOL NSMouseInRect(CGPoint, CGRect, BOOL);
+static IMP gListenMouseDown, gListenMouseUp, gListenMouseMoved, gListenBecomeKey, gListenHitTest;
+static void ShimLogListenMouseDown(id self, SEL _cmd, NSEvent *e) {
+    NSView *cv = e.window.contentView;
+    SHIMLog(@"SHIM SDL mouseDown loc=(%.1f,%.1f) cv=%.0fx%.0f inRect=%d", e.locationInWindow.x, e.locationInWindow.y, cv.frame.size.width, cv.frame.size.height, (int)NSMouseInRect(e.locationInWindow, cv.frame, NO));
+    ((void (*)(id, SEL, id))gListenMouseDown)(self, _cmd, e);
+    SHIMLog(@"SHIM SDL mouseDown returned");
+}
+static void ShimLogListenMouseUp(id self, SEL _cmd, NSEvent *e) {
+    SHIMLog(@"SHIM SDL mouseUp");
+    ((void (*)(id, SEL, id))gListenMouseUp)(self, _cmd, e);
+}
+static void ShimLogListenMouseMoved(id self, SEL _cmd, NSEvent *e) {
+    ((void (*)(id, SEL, id))gListenMouseMoved)(self, _cmd, e);
+    SHIMLog(@"SHIM SDL mouseMoved loc=(%.1f,%.1f)", e.locationInWindow.x, e.locationInWindow.y);
+}
+static void ShimLogListenBecomeKey(id self, SEL _cmd, id n) {
+    SHIMLog(@"SHIM SDL windowDidBecomeKey");
+    ((void (*)(id, SEL, id))gListenBecomeKey)(self, _cmd, n);
+}
+static BOOL ShimLogListenHitTest(id self, SEL _cmd, NSEvent *e) {
+    BOOL r = ((BOOL (*)(id, SEL, id))gListenHitTest)(self, _cmd, e);
+    SHIMLog(@"SHIM SDL processHitTest=%d", (int)r);
+    return r;
+}
+static void ShimInstallListenerLogging(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    Class c = objc_getClass("Cocoa_WindowListener");
+    SHIMLog(@"SHIM listener class=%s", c ? "yes" : "nil");
+    if (!c) return;
+    Method m;
+    if ((m = class_getInstanceMethod(c, sel_registerName("mouseDown:")))) gListenMouseDown = method_setImplementation(m, (IMP)ShimLogListenMouseDown);
+    if ((m = class_getInstanceMethod(c, sel_registerName("mouseUp:")))) gListenMouseUp = method_setImplementation(m, (IMP)ShimLogListenMouseUp);
+    if ((m = class_getInstanceMethod(c, sel_registerName("mouseMoved:")))) gListenMouseMoved = method_setImplementation(m, (IMP)ShimLogListenMouseMoved);
+    if ((m = class_getInstanceMethod(c, sel_registerName("windowDidBecomeKey:")))) gListenBecomeKey = method_setImplementation(m, (IMP)ShimLogListenBecomeKey);
+    if ((m = class_getInstanceMethod(c, sel_registerName("processHitTest:")))) gListenHitTest = method_setImplementation(m, (IMP)ShimLogListenHitTest);
+    SHIMLog(@"SHIM listener hooked md=%p mm=%p bk=%p ht=%p", gListenMouseDown, gListenMouseMoved, gListenBecomeKey, gListenHitTest);
+}
+static void ShimVpadInstall(void);
+static void ShimVpadBringFront(void);
+static void ShimVpadSync(void);
 static void ShimAttach(NSWindow *w) {
+    ShimInstallListenerLogging();
     if (!gRootVC || !w.contentView || ![gWindows containsObject:w]) return;
     UIView *v = w.contentView.hostView;
     if (v.superview == gRootVC.view) return;
-    v.frame = gRootVC.view.bounds;
+    CGRect bounds = ShimScreenBounds();
+    CGRect logical = w.frame;
+    if (logical.size.width < 1 || logical.size.height < 1) logical = ShimLogicalScreenBounds();
+    w.contentView.frame = logical;
+    v.frame = bounds;
     v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [gRootVC.view addSubview:v];
-    w.frame = gRootVC.view.bounds;  // a Mac window becomes the whole screen
+    ShimVpadBringFront();
     ShimNotify(w, @"DidResize");
     ShimNotify(w, @"DidBecomeMain");
     ShimNotify(w, @"DidBecomeKey");
 }
 
+
 @implementation NSWindow
 SHIM_RESOLVE
+- (void)setVisible:(BOOL)v { [self setIsVisible:v]; }
+- (BOOL)visible { return [self isVisible]; }
+- (void)setTabbingMode:(long)mode {}
+- (void)setAcceptsTouchEvents:(BOOL)v {}
+- (void)setWantsBestResolutionOpenGLSurface:(BOOL)v {}
+- (void)setOneShot:(BOOL)v {}
+- (void)setAlphaValue:(CGFloat)v {}
+- (void)registerForDraggedTypes:(NSArray *)types {}
+- (id)standardWindowButton:(unsigned long)button { return nil; }
+- (BOOL)isMiniaturized { return NO; }
+- (BOOL)isZoomed { return NO; }
+- (CGPoint)mouseLocationOutsideOfEventStream { return CGPointMake(0, 0); }
 - (instancetype)initWithContentRect:(CGRect)rect styleMask:(NSUInteger)style backing:(NSUInteger)backing defer:(BOOL)defer {
     if ((self = [super init])) {
+        static int n; if (n++ < 4) SHIMLog(@"SHIM NSWindow init rect %g x %g", rect.size.width, rect.size.height);
+        if (rect.size.width < 1 || rect.size.height < 1) rect = ShimLogicalScreenBounds();
         _frame = rect;
         self.contentView = [[NSView alloc] initWithFrame:rect];
     }
@@ -439,16 +1063,24 @@ SHIM_RESOLVE
     switch (e.type) {
         case NSEventTypeLeftMouseDown: sel = @selector(mouseDown:); break;
         case NSEventTypeLeftMouseUp: sel = @selector(mouseUp:); break;
+        case NSEventTypeRightMouseDown: sel = @selector(rightMouseDown:); break;
+        case NSEventTypeRightMouseUp: sel = @selector(rightMouseUp:); break;
         case NSEventTypeLeftMouseDragged: sel = @selector(mouseDragged:); break;
+        case NSEventTypeRightMouseDragged: sel = @selector(rightMouseDragged:); break;
         case NSEventTypeMouseMoved: sel = @selector(mouseMoved:); break;
         case NSEventTypeScrollWheel: sel = @selector(scrollWheel:); break;
+        case NSEventTypeMagnify: sel = @selector(magnifyWithEvent:); break;
+        case NSEventTypeRotate: sel = @selector(rotateWithEvent:); break;
+        case NSEventTypeSmartMagnify: sel = @selector(smartMagnifyWithEvent:); break;
         case NSEventTypeKeyDown: sel = @selector(keyDown:); break;
         case NSEventTypeKeyUp: sel = @selector(keyUp:); break;
         case NSEventTypeFlagsChanged: sel = @selector(flagsChanged:); break;
     }
+    SHIMLog(@"SHIM wnd ev type=%lu loc=(%.1f,%.1f) content=%@ cframe=%.0fx%.0f wframe=%.0fx%.0f target=%@ sel=%s resp=%d wins=%lu", (unsigned long)e.type, e.locationInWindow.x, e.locationInWindow.y, NSStringFromClass([self.contentView class]), self.contentView.frame.size.width, self.contentView.frame.size.height, self.frame.size.width, self.frame.size.height, NSStringFromClass([target class]), sel ? sel_getName(sel) : "NULL", sel ? [target respondsToSelector:sel] : 0, (unsigned long)gWindows.count);
     if (sel && [target respondsToSelector:sel]) ((void (*)(id, SEL, id))objc_msgSend)(target, sel, e);
 }
 - (void)makeKeyAndOrderFront:(id)sender {
+    static int n; if (n++ < 4) SHIMLog(@"SHIM NSWindow makeKeyAndOrderFront rootVC=%d content=%p", gRootVC != nil, self.contentView);
     if (![gWindows containsObject:self]) [gWindows addObject:self];
     ShimAttach(self);
 }
@@ -462,7 +1094,7 @@ SHIM_RESOLVE
 SHIM_RESOLVE
 + (instancetype)mainScreen { static NSScreen *s; if (!s) s = [NSScreen new]; return s; }
 + (NSArray *)screens { return @[[self mainScreen]]; }
-- (CGRect)frame { return gRootVC ? gRootVC.view.bounds : CGRectMake(0, 0, 1376, 1032); }
+- (CGRect)frame { CGRect b = ShimLogicalScreenBounds(); static int n; if (n++ < 4) SHIMLog(@"SHIM NSScreen frame %g x %g", b.size.width, b.size.height); return b; }
 - (CGRect)visibleFrame { return [self frame]; }
 - (NSDictionary *)deviceDescription { return @{@"NSScreenNumber": @1, @"NSDeviceSize": [NSValue valueWithCGSize:[self frame].size]}; }
 - (NSString *)localizedName { return @"iPad"; }
@@ -532,7 +1164,7 @@ static void ShimUIKitFiberMain(void) {
 }
 
 static void ShimStartUIKitOnFiber(void) {
-    NSLog(@"SHIM game polls for events: starting UIKit on its own stack");
+    SHIMLog(@"SHIM game polls for events: starting UIKit on its own stack");
     gUIKitStarted = gUIKitOnFiber = gPolling = YES;
     if (!gEventQueue) gEventQueue = [NSMutableArray new];
     size_t size = 8 << 20, guard = 16 << 10;
@@ -550,7 +1182,7 @@ static void ShimYieldToGame(void) {
     static BOOL yielded;
     if (!gUIKitOnFiber || yielded) return;
     yielded = YES;
-    NSLog(@"SHIM UIKit up: resuming the game's loop");
+    SHIMLog(@"SHIM UIKit up: resuming the game's loop");
     ShimContextSwitch(&gUIKitContext, &gGameContext);
 }
 
@@ -570,6 +1202,323 @@ static NSEvent *ShimTakeEvent(uint64_t mask, BOOL dequeue) {
     return nil;
 }
 
+// MARK: Scripted input (debug channel)
+// We push a file into the app container at Documents/shim_input.txt with lines
+//   click <fx> <fy>     (fractions of the window, origin top-left)
+// and the next poll injects the mouse events; the file is then removed. Lets a
+// run be driven through menus without rebuilding the IPA.
+static void ShimPostMouse(NSEventType type, CGPoint p, NSWindow *w) {
+    SHIMLog(@"SHIM post type=%lu p=(%.1f,%.1f) w=%@", (unsigned long)type, p.x, p.y, NSStringFromClass([w class]));
+    NSEvent *e = [NSEvent new];
+    e.type = type;
+    e.locationInWindow = p;
+    e.timestamp = NSProcessInfo.processInfo.systemUptime;
+    e.window = w;
+    e.clickCount = 1;
+    e.modifierFlags = 0;
+    if (!gEventQueue) gEventQueue = [NSMutableArray new];
+    [gEventQueue addObject:e];
+}
+
+static void ShimPollInputFile(void) {
+    static CFAbsoluteTime last;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - last < 0.25) return;
+    last = now;
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/shim_input.txt"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) return;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    NSWindow *w = gWindows.lastObject;
+    if (!w || !data.length) return;
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    SHIMLog(@"SHIM input: %@", text);
+    CGSize sz = w.frame.size;
+    CGFloat scale = ShimDisplayScale();  // events are in window pixels, the frame is in points
+    for (NSString *raw in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        NSArray<NSString *> *p = [raw componentsSeparatedByString:@" "];
+        if (p.count < 2) continue;
+        if ([p[0] isEqualToString:@"click"] && p.count >= 3) {
+            CGPoint pt = CGPointMake(p[1].doubleValue * sz.width * scale, (1.0 - p[2].doubleValue) * sz.height * scale);
+            ShimPostMouse(NSEventTypeMouseMoved, pt, w);
+            ShimPostMouse(NSEventTypeLeftMouseDown, pt, w);
+            ShimPostMouse(NSEventTypeLeftMouseUp, pt, w);
+            SHIMLog(@"SHIM click (%.2f, %.2f) -> (%.0f, %.0f)", p[1].doubleValue, p[2].doubleValue, pt.x, pt.y);
+        } else if ([p[0] isEqualToString:@"sdltouch"]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ShimSDLTouchEmit(0, 0.5f, 0.5f, 777); });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.70 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ShimSDLTouchEmit(1, 0.52f, 0.48f, 777); });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ShimSDLTouchEmit(2, 0.52f, 0.48f, 777); });
+            SHIMLog(@"SHIM sdltouch test fired");
+        } else if ([p[0] isEqualToString:@"sdltouchdrag"]) {
+            for (int i = 0; i <= 12; i++) {
+                float x = 0.40f + 0.0125f * (float)i;
+                int64_t t = (int64_t)((0.2 + 0.04 * i) * NSEC_PER_SEC);
+                int phase = (i == 0) ? 0 : (i == 12 ? 2 : 1);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, t), dispatch_get_main_queue(), ^{
+                    ShimSDLTouchEmit(phase, x, 0.5f, 888);
+                });
+            }
+            SHIMLog(@"SHIM sdltouchdrag fired");
+        } else if ([p[0] isEqualToString:@"ptap"] || [p[0] isEqualToString:@"pdrag"]) {
+            BOOL drag = [p[0] isEqualToString:@"pdrag"];
+            float x = p.count >= 3 ? p[1].floatValue : 0.5f;
+            float y = p.count >= 3 ? p[2].floatValue : 0.5f;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ShimNativePointerEvent(35, 4242, x, y); });
+            if (drag) {
+                for (int i = 1; i <= 12; i++) {
+                    float nx = x + 0.012f * (float)i;
+                    int64_t t = (int64_t)((0.10 + 0.07 * i) * NSEC_PER_SEC);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, t), dispatch_get_main_queue(), ^{ ShimNativePointerEvent(34, 4242, nx, y); });
+                }
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 + 0.07 * 12 + 0.12) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ ShimNativePointerEvent(36, 4242, x + 0.144f, y); });
+            } else {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ShimNativePointerEvent(36, 4242, x, y); });
+            }
+            SHIMLog(@"SHIM %@ fired at (%.3f,%.3f)", p[0], x, y);
+        } else if ([p[0] isEqualToString:@"pinch"]) {
+            float x = p.count >= 3 ? p[1].floatValue : 0.5f;
+            float y = p.count >= 3 ? p[2].floatValue : 0.5f;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                ShimNativePointerEvent(35, 5001, x - 0.04f, y);
+                ShimNativePointerEvent(35, 5002, x + 0.04f, y);
+            });
+            for (int i = 1; i <= 10; i++) {
+                float d = 0.04f + 0.006f * (float)i;
+                int64_t t = (int64_t)((0.25 + 0.06 * i) * NSEC_PER_SEC);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, t), dispatch_get_main_queue(), ^{
+                    ShimNativePointerEvent(34, 5001, x - d, y);
+                    ShimNativePointerEvent(34, 5002, x + d, y);
+                });
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                ShimNativePointerEvent(36, 5001, x - 0.10f, y);
+                ShimNativePointerEvent(36, 5002, x + 0.10f, y);
+            });
+            SHIMLog(@"SHIM pinch fired at (%.3f,%.3f)", x, y);
+        } else if ([p[0] isEqualToString:@"praw"]) {
+            int type = p.count >= 3 ? p[1].intValue : 34;
+            float x = p.count >= 4 ? p[2].floatValue : 0.5f;
+            float y = p.count >= 4 ? p[3].floatValue : 0.5f;
+            int tid = p.count >= 5 ? p[4].intValue : 4242;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ShimNativePointerEvent(type, tid, x, y); });
+            SHIMLog(@"SHIM praw %d id=%d at (%.3f,%.3f)", type, tid, x, y);
+        } else if ([p[0] isEqualToString:@"phold"]) {
+            float x = p.count >= 3 ? p[1].floatValue : 0.5f;
+            float y = p.count >= 3 ? p[2].floatValue : 0.5f;
+            double secs = p.count >= 4 ? p[3].doubleValue : 8.0;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ShimNativePointerEvent(35, 4242, x, y); });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((0.10 + secs) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ShimNativePointerEvent(36, 4242, x, y); });
+            SHIMLog(@"SHIM phold fired at (%.3f,%.3f) for %.1fs", x, y, secs);
+        } else if ([p[0] isEqualToString:@"ttap"] || [p[0] isEqualToString:@"tdrag"] || [p[0] isEqualToString:@"thold"] || [p[0] isEqualToString:@"tpinch"]) {
+            // synthetic touch through the SAME tap/drag/hold classification as a real finger
+            BOOL drag = [p[0] isEqualToString:@"tdrag"];
+            BOOL hold = [p[0] isEqualToString:@"thold"];
+            BOOL pinch = [p[0] isEqualToString:@"tpinch"];
+            float fx = p.count >= 3 ? p[1].floatValue : 0.5f;
+            float fy = p.count >= 3 ? p[2].floatValue : 0.5f;
+            double secs = p.count >= 4 ? p[3].doubleValue : 3.0;
+            NSWindow *w = gWindows.lastObject;
+            ShimHostView *hv = w ? (ShimHostView *)w.contentView.hostView : nil;
+            if (!hv) { SHIMLog(@"SHIM t*: no host view"); return; }
+            CGSize sz = hv.bounds.size;
+            static char keys[4];
+            void *k0 = &keys[0], *k1 = &keys[1];
+            CGPoint at = CGPointMake(fx * sz.width, fy * sz.height);
+            if (pinch) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [hv shimPtrFeedTouch:k0 phase:0 at:CGPointMake(at.x - 0.04 * sz.width, at.y) tapCount:1];
+                    [hv shimPtrFeedTouch:k1 phase:0 at:CGPointMake(at.x + 0.04 * sz.width, at.y) tapCount:1];
+                });
+                for (int i = 1; i <= 10; i++) {
+                    CGFloat d = (0.04 + 0.006 * i) * sz.width;
+                    int64_t tt = (int64_t)((0.25 + 0.06 * i) * NSEC_PER_SEC);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, tt), dispatch_get_main_queue(), ^{
+                        [hv shimPtrFeedTouch:k0 phase:1 at:CGPointMake(at.x - d, at.y) tapCount:1];
+                        [hv shimPtrFeedTouch:k1 phase:1 at:CGPointMake(at.x + d, at.y) tapCount:1];
+                    });
+                }
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [hv shimPtrFeedTouch:k0 phase:2 at:CGPointMake(at.x - 0.10 * sz.width, at.y) tapCount:1];
+                    [hv shimPtrFeedTouch:k1 phase:2 at:CGPointMake(at.x + 0.10 * sz.width, at.y) tapCount:1];
+                });
+            } else {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [hv shimPtrFeedTouch:k0 phase:0 at:at tapCount:1];
+                });
+                if (drag) {
+                    for (int i = 1; i <= 20; i++) {
+                        CGFloat nx = at.x + 0.010 * i * sz.width;
+                        int64_t tt = (int64_t)((0.10 + 0.016 * i) * NSEC_PER_SEC);
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, tt), dispatch_get_main_queue(), ^{
+                            [hv shimPtrFeedTouch:k0 phase:1 at:CGPointMake(nx, at.y) tapCount:1];
+                        });
+                    }
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((0.10 + 0.016 * 20 + 0.05) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        [hv shimPtrFeedTouch:k0 phase:2 at:CGPointMake(at.x + 0.200 * sz.width, at.y) tapCount:1];
+                    });
+                } else if (hold) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((0.10 + secs) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        [hv shimPtrFeedTouch:k0 phase:2 at:at tapCount:1];
+                    });
+                } else {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((0.10 + 0.09) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        [hv shimPtrFeedTouch:k0 phase:2 at:at tapCount:1];
+                    });
+                }
+            }
+            SHIMLog(@"SHIM %@ fired at (%.3f,%.3f)", p[0], fx, fy);
+        } else if ([p[0] isEqualToString:@"pointer"]) {
+            float x = p.count >= 3 ? p[1].floatValue : 0.5f;
+            float y = p.count >= 3 ? p[2].floatValue : 0.5f;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ShimNativePointerEvent(35, 4242, x, y); });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.50 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ShimNativePointerEvent(34, 4242, x + 0.02f, y); });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.90 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ShimNativePointerEvent(34, 4242, x + 0.04f, y); });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.30 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ShimNativePointerEvent(36, 4242, x + 0.04f, y); });
+            SHIMLog(@"SHIM pointer test fired at (%.3f,%.3f)", x, y);
+        } else if ([p[0] isEqualToString:@"key"]) {
+            unsigned short code = p[1].intValue;
+            NSString *chars = code == 36 ? @"\r" : code == 49 ? @" " : code == 48 ? @"\t" : code == 53 ? @"\x1b" : @"";
+            for (NSEventType t = NSEventTypeKeyDown; t <= NSEventTypeKeyUp; t++) {
+                NSEvent *e = [NSEvent new];
+                e.type = t; e.keyCode = code; e.characters = chars; e.charactersIgnoringModifiers = chars;
+                e.timestamp = NSProcessInfo.processInfo.systemUptime; e.window = w; e.modifierFlags = 0;
+                if (!gEventQueue) gEventQueue = [NSMutableArray new];
+                [gEventQueue addObject:e];
+            }
+            SHIMLog(@"SHIM key %d", code);
+        }
+    }
+}
+
+// MARK: Generic gamepad -> pointer / click / wheel / key translator
+// IOKit.m: buttons[0..14] = HID usages 1..15 (A,B,X,Y,LB,RB,LS,RS,Start,Back,Guide,DPad U/D/L/R),
+// axes[0..5] = X, Y, Z(LT), Rx, Ry, Rz(RT) in -32767..32767.
+static void (*gShimPadSnapshotFn)(int *, int *);
+static void ShimPadSnapshot(int *buttons, int *axes) {
+    if (!gShimPadSnapshotFn)
+        gShimPadSnapshotFn = (void (*)(int *, int *))dlsym(RTLD_DEFAULT, "ShimHidPadSnapshot");
+    if (gShimPadSnapshotFn) { gShimPadSnapshotFn(buttons, axes); return; }
+    memset(buttons, 0, 15 * sizeof(int));
+    memset(axes, 0, 6 * sizeof(int));
+}
+
+static CGPoint gShimPadPoint;       // pointer position in window pixels, origin top-left
+static BOOL gShimPadPointValid;
+static int gShimPadPrev[15];
+static CFAbsoluteTime gShimPadLastTick;
+static CFTimeInterval gShimPadWheelAt;
+
+static void ShimPadPost(NSEventType type, CGPoint loc, NSWindow *w) {
+    NSEvent *e = [NSEvent new];
+    e.type = type;
+    e.locationInWindow = loc;
+    e.timestamp = NSProcessInfo.processInfo.systemUptime;
+    e.window = w;
+    e.clickCount = 1;
+    if (type == NSEventTypeRightMouseDown || type == NSEventTypeRightMouseUp) e.buttonNumber = 1;
+    ShimDispatch(e);
+}
+
+static void ShimPadKey(unsigned short code, NSString *chars, NSWindow *w) {
+    for (NSEventType t = NSEventTypeKeyDown; t <= NSEventTypeKeyUp; t++) {
+        NSEvent *e = [NSEvent new];
+        e.type = t;
+        e.keyCode = code;
+        e.characters = chars;
+        e.charactersIgnoringModifiers = chars;
+        e.timestamp = NSProcessInfo.processInfo.systemUptime;
+        e.window = w;
+        ShimDispatch(e);
+    }
+}
+
+static void ShimPadWheel(CGFloat dy, CGPoint loc, NSWindow *w) {
+    NSEvent *e = [NSEvent new];
+    e.type = NSEventTypeScrollWheel;
+    e.locationInWindow = loc;
+    e.timestamp = NSProcessInfo.processInfo.systemUptime;
+    e.window = w;
+    e.scrollingDeltaX = e.deltaX = 0;
+    e.scrollingDeltaY = e.deltaY = dy;
+    e.hasPreciseScrollingDeltas = YES;
+    ShimDispatch(e);
+}
+
+static BOOL gShimPadDirty;
+void ShimPadNudge(float dx, float dy) {
+    gShimPadPoint.x += dx;
+    gShimPadPoint.y += dy;
+    gShimPadDirty = YES;
+}
+
+static void ShimPollGamepad(void) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (gShimPadLastTick && now - gShimPadLastTick < 1.0 / 120.0) return;
+    double dt = gShimPadLastTick ? now - gShimPadLastTick : 1.0 / 60.0;
+    gShimPadLastTick = now;
+    NSWindow *w = gWindows.lastObject;
+    if (!w) return;
+    int b[15], ax[6];
+    ShimPadSnapshot(b, ax);
+    static int sPadPolls; static CFAbsoluteTime sPadLogAt;
+    if (ShimDebugLog()) {
+        sPadPolls++;
+        if (now - sPadLogAt >= 1.0) {
+            SHIMLog(@"SHIM pad poll rate=%d/s ax=(%d,%d) ptr=(%.0f,%.0f) dt=%.3f", sPadPolls, ax[0], ax[1], gShimPadPoint.x, gShimPadPoint.y, dt);
+            sPadPolls = 0; sPadLogAt = now;
+        }
+    }
+    CGSize sz = w.frame.size;
+    CGFloat wpx = sz.width, hpx = sz.height;
+    if (wpx <= 0 || hpx <= 0) return;
+    if (!gShimPadPointValid) { gShimPadPoint = CGPointMake(wpx * 0.5, hpx * 0.5); gShimPadPointValid = YES; }
+    CGFloat sx = ax[0] / 32767.0, sy = ax[1] / 32767.0;
+    if (fabs(sx) < 0.2) sx = 0;
+    if (fabs(sy) < 0.2) sy = 0;
+    CGFloat dx = sx * 1400.0 * dt, dy = sy * 1400.0 * dt;
+    CGFloat step = 600.0 * dt;
+    if (b[13]) dx -= step;   // d-pad left
+    if (b[14]) dx += step;   // d-pad right
+    if (b[11]) dy -= step;   // d-pad up
+    if (b[12]) dy += step;   // d-pad down
+    BOOL moved = (dx != 0 || dy != 0 || gShimPadDirty);
+    gShimPadDirty = NO;
+    if (moved) {
+        gShimPadPoint.x += dx;
+        gShimPadPoint.y += dy;
+        if (gShimPadPoint.x < 0) gShimPadPoint.x = 0;
+        if (gShimPadPoint.x > wpx) gShimPadPoint.x = wpx;
+        if (gShimPadPoint.y < 0) gShimPadPoint.y = 0;
+        if (gShimPadPoint.y > hpx) gShimPadPoint.y = hpx;
+        ShimPadPost(NSEventTypeMouseMoved, CGPointMake(gShimPadPoint.x, hpx - gShimPadPoint.y), w);
+    }
+    CGPoint loc = CGPointMake(gShimPadPoint.x, hpx - gShimPadPoint.y);
+    if (b[0] && !gShimPadPrev[0]) {   // A = left click
+        ShimPadPost(NSEventTypeMouseMoved, loc, w);
+        ShimPadPost(NSEventTypeLeftMouseDown, loc, w);
+    }
+    if (!b[0] && gShimPadPrev[0]) ShimPadPost(NSEventTypeLeftMouseUp, loc, w);
+    if (b[1] && !gShimPadPrev[1]) {   // B = right click
+        ShimPadPost(NSEventTypeMouseMoved, loc, w);
+        ShimPadPost(NSEventTypeRightMouseDown, loc, w);
+    }
+    if (!b[1] && gShimPadPrev[1]) ShimPadPost(NSEventTypeRightMouseUp, loc, w);
+    if (b[2] && !gShimPadPrev[2]) ShimPadKey(36, @"\r", w);      // X = Return
+    if (b[3] && !gShimPadPrev[3]) ShimPadKey(53, @"\x1b", w);    // Y = Escape
+    if (b[8] && !gShimPadPrev[8]) ShimPadKey(36, @"\r", w);      // Start = Return
+    if (b[9] && !gShimPadPrev[9]) ShimPadKey(53, @"\x1b", w);    // Back = Escape
+    if (b[4] && !gShimPadPrev[4]) ShimPadWheel(60.0, loc, w);    // LB = wheel up
+    if (b[5] && !gShimPadPrev[5]) ShimPadWheel(-60.0, loc, w);   // RB = wheel down
+    if (ax[2] > 8000 && now - gShimPadWheelAt > 0.12) { ShimPadWheel(40.0, loc, w); gShimPadWheelAt = now; }
+    if (ax[5] > 8000 && now - gShimPadWheelAt > 0.12) { ShimPadWheel(-40.0, loc, w); gShimPadWheelAt = now; }
+    for (int i = 0; i < 15; i++) gShimPadPrev[i] = b[i] ? 1 : 0;
+    static int logged;
+    if (!logged && (moved || b[0] || b[1])) {
+        logged = 1;
+        SHIMLog(@"SHIM pad translator active: pointer=(%.0f,%.0f) w=%.0fx%.0f", gShimPadPoint.x, gShimPadPoint.y, wpx, hpx);
+    }
+}
+
 @implementation NSApplication
 SHIM_RESOLVE
 + (instancetype)sharedApplication {
@@ -580,13 +1529,25 @@ SHIM_RESOLVE
 - (void)activateIgnoringOtherApps:(BOOL)flag {}
 - (void)finishLaunching {}
 - (NSArray *)windows { return gWindows; }
-- (void)terminate:(id)sender { exit(0); }
+- (void)terminate:(id)sender {
+    SHIMLog(@"SHIM -[NSApplication terminate:] sender=%@", sender);
+    void *frames[64];
+    int n = backtrace(frames, 64);
+    NSString *exeName = NSProcessInfo.processInfo.processName;
+    for (int i = 0; i < n; i++) {
+        Dl_info info;
+        if (dladdr(frames[i], &info) && info.dli_fname && exeName.UTF8String &&
+            strstr(info.dli_fname, exeName.UTF8String))
+            SHIMLog(@"SHIM terminate frame %d: +0x%lx", i, (unsigned long)((char *)frames[i] - (char *)info.dli_fbase));
+    }
+    exit(0);
+}
 - (void)sendEvent:(NSEvent *)e { [e.window sendEvent:e]; }
 - (NSWindow *)keyWindow { return gWindows.lastObject; }
 - (NSWindow *)mainWindow { return gWindows.lastObject; }
 - (void)run {
     if (gUIKitStarted) { for (;;) CFRunLoopRun(); }  // UIKit already up (game polled first)
-    NSLog(@"SHIM -[NSApplication run] -> UIApplicationMain");
+    SHIMLog(@"SHIM -[NSApplication run] -> UIApplicationMain");
     UIApplicationMain(*_NSGetArgc(), *_NSGetArgv(), @"UIApplication", @"ShimAppDelegate");  // Info.plist NSPrincipalClass is the Mac app class
 }
 - (BOOL)isRunning { return gUIKitStarted; }
@@ -609,10 +1570,14 @@ SHIM_RESOLVE
 }
 - (NSEvent *)nextEventMatchingMask:(uint64_t)mask untilDate:(NSDate *)date inMode:(NSString *)mode dequeue:(BOOL)dequeue {
     if (!gUIKitStarted) ShimStartUIKitOnFiber();
+    ShimPollInputFile();
+    ShimPollGamepad();
     NSEvent *e = ShimTakeEvent(mask, dequeue);
     NSTimeInterval wait = date ? date.timeIntervalSinceNow : 0;
     while (!e) {  // let iOS deliver input (our touch/key handlers queue it), until an event or the date
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, MAX(0, MIN(wait, 0.25)), true);
+        ShimPollInputFile();
+        ShimPollGamepad();
         e = ShimTakeEvent(mask, dequeue);
         wait = date ? date.timeIntervalSinceNow : 0;
         if (wait <= 0) break;
@@ -621,7 +1586,7 @@ SHIM_RESOLVE
     static unsigned polls, delivered; static CFAbsoluteTime last;
     polls++; if (e && dequeue) delivered++;
     if (CFAbsoluteTimeGetCurrent() - last > 5) {  // is input reaching a polling game?
-        NSLog(@"SHIM polls=%u delivered=%u queued=%lu (last 5 s)", polls, delivered, (unsigned long)gEventQueue.count);
+        if (ShimDebugLog()) SHIMLog(@"SHIM polls=%u delivered=%u queued=%lu (last 5 s)", polls, delivered, (unsigned long)gEventQueue.count);
         polls = delivered = 0; last = CFAbsoluteTimeGetCurrent();
     }
     return e;
@@ -680,7 +1645,7 @@ __attribute__((visibility("default"))) int NSApplicationMain(int argc, const cha
     NSString *delegateName = info[@"SHIMAppDelegate"] ?: NibDelegateClass(info[@"NSMainNibFile"]);
     static id delegate;  // nib top-level objects are retained by the nib owner; keep it alive
     delegate = [NSClassFromString(delegateName) new];
-    NSLog(@"SHIM NSApplicationMain principal=%@ delegate=%@ (%@)", principal, delegateName, delegate);
+    SHIMLog(@"SHIM NSApplicationMain principal=%@ delegate=%@ (%@)", principal, delegateName, delegate);
     app.delegate = delegate;
     [app run];
     return 0;
@@ -756,6 +1721,278 @@ static NSUInteger ShimMacModifiers(UIKeyModifierFlags f) {
 @implementation ShimAppDelegate
 @end
 
+// ProMotion: iOS only raises an app's render cadence above 60 Hz when the app
+// supplies a preferred frame rate range through an active CADisplayLink (or a
+// CAAnimation); Info.plist and AppOptions alone do nothing on iPad. The game has
+// no display link of its own, so ask for the screen's maximum refresh rate here.
+// https://developer.apple.com/documentation/quartzcore/optimizing-iphone-and-ipad-apps-to-support-promotion-displays
+@interface ShimPromotionRequester : NSObject
+@end
+@implementation ShimPromotionRequester
+- (void)shimTick:(CADisplayLink *)link {
+    static int ticks;
+    ticks++;
+    if (ticks <= 2 || ticks % 300 == 0)
+        if (ShimDebugLog()) SHIMLog(@"SHIM ProMotion tick %d duration=%.5f target=%.3f", ticks, link.duration, link.targetTimestamp);
+}
+@end
+
+static CADisplayLink *gProMotionLink;
+static ShimPromotionRequester *gProMotionRequester;
+static void ShimRequestHighRefreshRate(UIWindowScene *scene) {
+    if (gProMotionLink) return;
+    UIScreen *screen = scene.screen;
+    NSInteger maxFPS = screen.maximumFramesPerSecond;
+    SHIMLog(@"SHIM ProMotion screen maxFPS=%ld bounds=%@", (long)maxFPS, NSStringFromCGRect(screen.bounds));
+    if (maxFPS <= 60) return;
+    gProMotionRequester = [ShimPromotionRequester new];
+    CADisplayLink *link = [CADisplayLink displayLinkWithTarget:gProMotionRequester selector:@selector(shimTick:)];
+    link.preferredFrameRateRange = CAFrameRateRangeMake(60, maxFPS, maxFPS);
+    [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    gProMotionLink = link;
+    SHIMLog(@"SHIM ProMotion link added range=%.0f..%.0f preferred=%.0f",
+          link.preferredFrameRateRange.minimum, link.preferredFrameRateRange.maximum,
+          link.preferredFrameRateRange.preferred);
+}
+
+
+// MARK: On-screen virtual gamepad (shared shim, generic: any game that reads gamepads)
+
+static void (*gShimVpadSetFn)(int, int, int);
+static int gShimVpadAttached;
+
+static void ShimVpadSet(int kind, int idx, int val) {
+    if (!gShimVpadSetFn) gShimVpadSetFn = (void (*)(int, int, int))dlsym(RTLD_DEFAULT, "ShimHidVirtualPadSet");
+    if (gShimVpadSetFn) gShimVpadSetFn(kind, idx, val);
+}
+
+static void ShimVpadAttach(void) {
+    if (gShimVpadAttached) return;
+    gShimVpadAttached = 1;
+    ShimVpadSet(2, 0, 1);
+}
+
+@interface ShimVpadButton : UIView
+@property (nonatomic, assign) int hidButton;
+@property (nonatomic, assign) int hidAxis;
+@end
+@implementation ShimVpadButton
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    ShimVpadAttach();
+    if (self.hidButton >= 0) ShimVpadSet(0, self.hidButton, 1);
+    if (self.hidAxis >= 0) ShimVpadSet(1, self.hidAxis, 32767);
+    self.alpha = 0.5;
+}
+- (void)shimRelease {
+    if (self.hidButton >= 0) ShimVpadSet(0, self.hidButton, 0);
+    if (self.hidAxis >= 0) ShimVpadSet(1, self.hidAxis, 0);
+    self.alpha = 1.0;
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self shimRelease]; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { [self shimRelease]; }
+@end
+
+@interface ShimVpadStick : UIView
+@property (nonatomic, assign) CGPoint origin;   // where the finger went down (floating origin)
+@property (nonatomic, assign) BOOL tracking;
+@property (nonatomic, strong) UIView *knob;
+@end
+@implementation ShimVpadStick
+- (UIView *)knob {
+    if (!_knob) {
+        CGFloat k = MIN(self.bounds.size.width, self.bounds.size.height) * 0.42;
+        _knob = [[UIView alloc] initWithFrame:CGRectMake(0, 0, k, k)];
+        _knob.backgroundColor = [UIColor colorWithWhite:1 alpha:0.34];
+        _knob.layer.cornerRadius = k * 0.5;
+        _knob.layer.borderWidth = 1.5;
+        _knob.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.75].CGColor;
+        _knob.userInteractionEnabled = NO;
+        _knob.center = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
+        [self addSubview:_knob];
+    }
+    return _knob;
+}
+- (void)shimApplyTouch:(UITouch *)t {
+    ShimVpadAttach();
+    CGPoint p = [t locationInView:self];
+    CGFloat r = MIN(self.bounds.size.width, self.bounds.size.height) * 0.5;
+    if (r < 1) return;
+    CGFloat dx = (p.x - self.origin.x) / r, dy = (p.y - self.origin.y) / r;
+    if (dx * dx + dy * dy < 0.06 * 0.06) { dx = 0; dy = 0; }
+    if (dx < -1) dx = -1; else if (dx > 1) dx = 1;
+    if (dy < -1) dy = -1; else if (dy > 1) dy = 1;
+    ShimVpadSet(1, 0, (int)(dx * 32767.0));
+    ShimVpadSet(1, 1, (int)(dy * 32767.0));
+    // knob follows the thumb (clamped to the stick radius) so the touch is visible
+    self.knob.center = CGPointMake(self.origin.x + dx * r, self.origin.y + dy * r);
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    UITouch *t = touches.anyObject;
+    if (!t) return;
+    self.origin = [t locationInView:self];
+    self.tracking = YES;
+    self.knob.center = self.origin;
+    ShimVpadAttach();
+    ShimVpadSet(1, 0, 0);
+    ShimVpadSet(1, 1, 0);
+    SHIMLog(@"SHIM vpad stick began at (%.0f,%.0f)", self.origin.x, self.origin.y);
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (!self.tracking) return;
+    for (UITouch *t in touches) [self shimApplyTouch:t];
+}
+- (void)shimRelease {
+    ShimVpadSet(1, 0, 0);
+    ShimVpadSet(1, 1, 0);
+    self.tracking = NO;
+    if (_knob) _knob.center = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { SHIMLog(@"SHIM vpad stick ended"); [self shimRelease]; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event { SHIMLog(@"SHIM vpad stick cancelled"); [self shimRelease]; }
+@end
+
+@interface ShimVpadOverlay : UIView
+@end
+@implementation ShimVpadOverlay
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    return (v == self) ? nil : v;
+}
+@end
+
+static UIView *gShimVpadOverlay;
+static NSTimer *gShimVpadSyncTimer;
+
+static void ShimVpadMakeButton(UIView *ov, NSString *title, int btn, int axis, CGRect frame, UIViewAutoresizing mask) {
+    ShimVpadButton *b = [[ShimVpadButton alloc] initWithFrame:frame];
+    b.hidButton = btn;
+    b.hidAxis = axis;
+    b.backgroundColor = [UIColor colorWithWhite:1 alpha:0.22];
+    b.layer.cornerRadius = MIN(frame.size.width, frame.size.height) * 0.5;
+    b.layer.borderWidth = 1.5;
+    b.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.6].CGColor;
+    b.userInteractionEnabled = YES;
+    b.multipleTouchEnabled = YES;
+    b.autoresizingMask = mask;
+    UILabel *l = [UILabel new];
+    l.text = title;
+    l.textColor = [UIColor colorWithWhite:1 alpha:0.9];
+    l.font = [UIFont boldSystemFontOfSize:MIN(frame.size.width, frame.size.height) * 0.4];
+    l.textAlignment = NSTextAlignmentCenter;
+    l.frame = b.bounds;
+    l.userInteractionEnabled = NO;
+    [b addSubview:l];
+    [ov addSubview:b];
+}
+
+// Register the controller connect/disconnect watcher once. Kept separate from ShimVpadInstall so
+// that it is armed even when a real controller is already connected at launch (in which case
+// ShimVpadInstall returns early); otherwise a later disconnect would never bring the pad back.
+// Real controller present? (GCController is the source of truth.) A file
+// Documents/shim_realpad.txt lets tests simulate "a controller is attached" without hardware.
+static BOOL ShimVpadHasRealController(void) {
+    if (GCController.controllers.count > 0) return YES;
+    NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/shim_realpad.txt"];
+    return [[NSFileManager defaultManager] fileExistsAtPath:p];
+}
+
+static void ShimVpadWatch(void) {
+    static int watched;
+    if (watched) return;
+    watched = 1;
+    [NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidConnectNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        dispatch_async(dispatch_get_main_queue(), ^{ ShimVpadSync(); });
+    }];
+    [NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidDisconnectNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        dispatch_async(dispatch_get_main_queue(), ^{ ShimVpadSync(); });
+    }];
+    gShimVpadSyncTimer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) { ShimVpadSync(); }];
+    [NSRunLoop.mainRunLoop addTimer:gShimVpadSyncTimer forMode:NSRunLoopCommonModes];
+}
+
+static void ShimVpadInstall(void) {
+    if (gShimVpadOverlay || !gRootVC) return;
+    id v = [NSBundle.mainBundle objectForInfoDictionaryKey:@"SHIMVirtualPad"];
+    if ([v isKindOfClass:[NSString class]] && [(NSString *)v isEqualToString:@"0"]) return;
+    ShimVpadWatch();
+    if (ShimVpadHasRealController()) return;   // a real controller is present: keep the screen clear
+    CGRect b = gRootVC.view.bounds;
+    if (b.size.width < 10 || b.size.height < 10) return;
+    CGFloat W = b.size.width, H = b.size.height;
+    ShimVpadOverlay *ov = [[ShimVpadOverlay alloc] initWithFrame:b];
+    ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    ov.userInteractionEnabled = YES;
+    ov.multipleTouchEnabled = YES;
+    UIViewAutoresizing toLeftTop = UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin;
+    UIViewAutoresizing toBottomLeft = UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin;
+    UIViewAutoresizing toBottomRight = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin;
+    // left stick
+    CGFloat sr = 130;
+    ShimVpadStick *st = [[ShimVpadStick alloc] initWithFrame:CGRectMake(50, H - 50 - 2 * sr, 2 * sr, 2 * sr)];
+    st.backgroundColor = [UIColor colorWithWhite:1 alpha:0.10];
+    st.layer.cornerRadius = sr;
+    st.layer.borderWidth = 2;
+    st.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.45].CGColor;
+    st.userInteractionEnabled = YES;
+    st.multipleTouchEnabled = YES;
+    st.autoresizingMask = toBottomLeft;
+    [ov addSubview:st];
+    // d-pad above the stick
+    CGFloat dp = 62, gap = 70;
+    CGFloat dx0 = 50 + sr - dp / 2, dy0 = H - 50 - 2 * sr - 30 - 3 * gap;
+    ShimVpadMakeButton(ov, @"▲", 11, -1, CGRectMake(dx0, dy0, dp, dp), toBottomLeft);
+    ShimVpadMakeButton(ov, @"▼", 12, -1, CGRectMake(dx0, dy0 + 2 * gap, dp, dp), toBottomLeft);
+    ShimVpadMakeButton(ov, @"◀", 13, -1, CGRectMake(dx0 - gap, dy0 + gap, dp, dp), toBottomLeft);
+    ShimVpadMakeButton(ov, @"▶", 14, -1, CGRectMake(dx0 + gap, dy0 + gap, dp, dp), toBottomLeft);
+    // face buttons (Xbox layout: A down, B right, X left, Y up)
+    CGFloat cx = W - 170, cy = H - 190, fr = 90, bs = 78;
+    ShimVpadMakeButton(ov, @"A", 0, -1, CGRectMake(cx - bs / 2, cy + fr - bs / 2, bs, bs), toBottomRight);
+    ShimVpadMakeButton(ov, @"B", 1, -1, CGRectMake(cx + fr - bs / 2, cy - bs / 2, bs, bs), toBottomRight);
+    ShimVpadMakeButton(ov, @"X", 2, -1, CGRectMake(cx - fr - bs / 2, cy - bs / 2, bs, bs), toBottomRight);
+    ShimVpadMakeButton(ov, @"Y", 3, -1, CGRectMake(cx - bs / 2, cy - fr - bs / 2, bs, bs), toBottomRight);
+    // triggers and bumpers: left pair above the stick, right pair above the face buttons
+    // (real controller: trigger on top, bumper underneath)
+    UIViewAutoresizing topLeft = UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin;
+    UIViewAutoresizing topRight = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
+    ShimVpadMakeButton(ov, @"LT", -1, 2, CGRectMake(40, 26, 104, 56), topLeft);
+    ShimVpadMakeButton(ov, @"LB", 4, -1, CGRectMake(40, 94, 104, 56), topLeft);
+    ShimVpadMakeButton(ov, @"RT", -1, 5, CGRectMake(W - 144, 26, 104, 56), topRight);
+    ShimVpadMakeButton(ov, @"RB", 5, -1, CGRectMake(W - 144, 94, 104, 56), topRight);
+    // start / back (top-centre)
+    ShimVpadMakeButton(ov, @"Back", 9, -1, CGRectMake(W / 2 - 150, 26, 130, 52), UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin);
+    ShimVpadMakeButton(ov, @"Start", 8, -1, CGRectMake(W / 2 + 20, 26, 130, 52), UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleBottomMargin);
+    gShimVpadOverlay = ov;
+    [gRootVC.view addSubview:ov];
+    [gRootVC.view bringSubviewToFront:ov];
+    SHIMLog(@"SHIM virtual pad overlay installed (%.0fx%.0f)", W, H);
+}
+
+// A real controller connected? then hide the on-screen pad; none? show it again.
+static void ShimVpadSync(void) {
+    if (!gRootVC) return;
+    BOOL hasController = ShimVpadHasRealController();
+    if (hasController) {
+        if (gShimVpadOverlay) {
+            [gShimVpadOverlay removeFromSuperview];
+            gShimVpadOverlay = nil;
+            if (gShimVpadAttached) { gShimVpadAttached = 0; ShimVpadSet(2, 0, 0); }
+            SHIMLog(@"SHIM virtual pad overlay hidden (controller connected)");
+        }
+    } else if (!gShimVpadOverlay) {
+        ShimVpadInstall();
+    }
+}
+
+static void ShimVpadBringFront(void) {
+    if (gShimVpadOverlay && gRootVC) {
+        if (gShimVpadOverlay.superview != gRootVC.view) [gRootVC.view addSubview:gShimVpadOverlay];
+        else [gRootVC.view bringSubviewToFront:gShimVpadOverlay];
+    } else {
+        ShimVpadInstall();
+        if (gShimVpadOverlay) [gRootVC.view bringSubviewToFront:gShimVpadOverlay];
+    }
+}
+
 @interface ShimSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @end
@@ -763,11 +2000,14 @@ static NSUInteger ShimMacModifiers(UIKeyModifierFlags f) {
 @implementation ShimSceneDelegate
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    gWindow = self.window;
     gRootVC = [ShimViewController new];
     gRootVC.view.backgroundColor = UIColor.blackColor;
     self.window.rootViewController = gRootVC;
     [self.window makeKeyAndVisible];
     for (NSWindow *w in gWindows) ShimAttach(w);
+    ShimVpadInstall();
+    ShimRequestHighRefreshRate((UIWindowScene *)scene);
 
     static BOOL launched;
     if (launched) return;
@@ -785,23 +2025,23 @@ static void ShimPostApp(NSString *name, SEL delegateSel) {
     [NSNotificationCenter.defaultCenter postNotification:n];
 }
 - (void)sceneWillResignActive:(UIScene *)scene {
-    NSLog(@"SHIM scene sceneWillResignActive (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
+    SHIMLog(@"SHIM scene sceneWillResignActive (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
     ShimPostApp(@"NSApplicationWillResignActiveNotification", @selector(applicationWillResignActive:));
     ShimPostApp(@"NSApplicationDidResignActiveNotification", @selector(applicationDidResignActive:));
     ShimWorkspaceActivation(NO);
 }
 - (void)sceneDidEnterBackground:(UIScene *)scene {
-    NSLog(@"SHIM scene sceneDidEnterBackground (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
+    SHIMLog(@"SHIM scene sceneDidEnterBackground (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
     ShimPostApp(@"NSApplicationWillHideNotification", @selector(applicationWillHide:));
     ShimPostApp(@"NSApplicationDidHideNotification", @selector(applicationDidHide:));
 }
 - (void)sceneWillEnterForeground:(UIScene *)scene {
-    NSLog(@"SHIM scene sceneWillEnterForeground (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
+    SHIMLog(@"SHIM scene sceneWillEnterForeground (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
     ShimPostApp(@"NSApplicationWillUnhideNotification", @selector(applicationWillUnhide:));
     ShimPostApp(@"NSApplicationDidUnhideNotification", @selector(applicationDidUnhide:));
 }
 - (void)sceneDidBecomeActive:(UIScene *)scene {
-    NSLog(@"SHIM scene sceneDidBecomeActive (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
+    SHIMLog(@"SHIM scene sceneDidBecomeActive (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
     ShimPostApp(@"NSApplicationWillBecomeActiveNotification", @selector(applicationWillBecomeActive:));
     ShimPostApp(@"NSApplicationDidBecomeActiveNotification", @selector(applicationDidBecomeActive:));
     ShimWorkspaceActivation(YES);
@@ -834,7 +2074,7 @@ static void ShimPostApp(NSString *name, SEL delegateSel) {
     NSNumber *replay = NSBundle.mainBundle.infoDictionary[@"SHIMControllerReplay"];
     if (!replay || replay.boolValue) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         for (GCController *c in GCController.controllers) {
-            NSLog(@"SHIM replaying controller connect for %@", c.vendorName);
+            SHIMLog(@"SHIM replaying controller connect for %@", c.vendorName);
             [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidConnectNotification object:c];
         }
         for (GCMouse *m in GCMouse.mice)
@@ -860,9 +2100,143 @@ static void ShimPostApp(NSString *name, SEL delegateSel) {
 
 @implementation NSAlert
 SHIM_RESOLVE
-- (id)addButtonWithTitle:(NSString *)title { NSLog(@"SHIM NSAlert button: %@", title); return nil; }
+- (id)addButtonWithTitle:(NSString *)title { SHIMLog(@"SHIM NSAlert button: %@", title); return nil; }
 - (NSInteger)runModal {
-    NSLog(@"SHIM NSAlert runModal: %@ | %@", self.messageText, self.informativeText);
+    SHIMLog(@"SHIM NSAlert runModal: %@ | %@", self.messageText, self.informativeText);
+    void *frames[64];
+    int n = backtrace(frames, 64);
+    NSString *exeName = NSProcessInfo.processInfo.processName;
+    for (int i = 0; i < n; i++) {
+        Dl_info info;
+        if (dladdr(frames[i], &info) && info.dli_fname && exeName.UTF8String &&
+            strstr(info.dli_fname, exeName.UTF8String))
+            SHIMLog(@"SHIM NSAlert frame %d: +0x%lx", i, (unsigned long)((char *)frames[i] - (char *)info.dli_fbase));
+    }
     return 1000;  // NSAlertFirstButtonReturn
 }
 @end
+
+// MARK: NSBitmapImageRep
+// SDL's Cocoa_CreateCursor builds a bitmap rep, then memcpy's the surface into
+// [rep bitmapData]. Generated stub returned nil, so SDL wrote to NULL (test35 crash).
+@interface NSBitmapImageRep : NSObject
+@property (nonatomic, assign) unsigned char *bitmapData;
+@property (nonatomic, assign) NSInteger pixelsWide, pixelsHigh, bytesPerRow, bitsPerPixel, samplesPerPixel;
+@property (nonatomic, assign) BOOL hasAlpha, isPlanar;
+@end
+
+@implementation NSBitmapImageRep
+SHIM_RESOLVE
+- (instancetype)initWithBitmapDataPlanes:(unsigned char **)planes pixelsWide:(NSInteger)w pixelsHigh:(NSInteger)h
+    bitsPerSample:(NSInteger)bps samplesPerPixel:(NSInteger)spp hasAlpha:(BOOL)alpha isPlanar:(BOOL)planar
+    colorSpaceName:(NSString *)csn bytesPerRow:(NSInteger)bpr bitsPerPixel:(NSInteger)bpp {
+    if ((self = [super init])) {
+        _pixelsWide = w; _pixelsHigh = h; _samplesPerPixel = spp; _hasAlpha = alpha; _isPlanar = planar;
+        _bitsPerPixel = bpp ?: (bps * spp);
+        _bytesPerRow = bpr ?: (_bitsPerPixel * w + 7) / 8;
+        size_t size = (size_t)_bytesPerRow * (size_t)(h > 0 ? h : 1);
+        _bitmapData = (unsigned char *)calloc(1, size ?: 1);
+        if (!_bitmapData) return nil;
+        if (planes) planes[0] = _bitmapData;
+        SHIMLog(@"SHIM NSBitmapImageRep %ldx%ld bpr=%ld bpp=%ld", (long)w, (long)h, (long)_bytesPerRow, (long)_bitsPerPixel);
+    }
+    return self;
+}
+- (unsigned char *)bitmapData { return _bitmapData; }
+- (void)dealloc { free(_bitmapData); }
+@end
+
+// MARK: NSCursor (the Win32 cursor path hides/shows and asks for system cursors)
+@interface NSCursor : NSObject
+@end
+
+@implementation NSCursor
+SHIM_RESOLVE
++ (NSCursor *)arrowCursor { static NSCursor *c; if (!c) c = [self new]; return c; }
++ (NSCursor *)currentCursor { return [self arrowCursor]; }
++ (NSCursor *)openHandCursor { return [self arrowCursor]; }
++ (NSCursor *)closedHandCursor { return [self arrowCursor]; }
++ (NSCursor *)pointingHandCursor { return [self arrowCursor]; }
++ (NSCursor *)IBeamCursor { return [self arrowCursor]; }
++ (NSCursor *)crosshairCursor { return [self arrowCursor]; }
++ (NSCursor *)resizeLeftRightCursor { return [self arrowCursor]; }
++ (NSCursor *)resizeUpDownCursor { return [self arrowCursor]; }
++ (NSCursor *)contextualMenuCursor { return [self arrowCursor]; }
++ (NSCursor *)disappearingItemCursor { return [self arrowCursor]; }
++ (void)hide {}
++ (void)unhide {}
+- (void)set {}
+- (void)push {}
+- (void)pop {}
+@end
+
+// MARK: AGXG17GDevice / MTLDevice macOS-only properties
+// DoGraphicsDeviceSelection asks for these; iOS MTLDevice/AGX device doesn't implement them.
+@implementation NSObject (ShimMTLDeviceMacOnly)
+- (BOOL)isHeadless { return NO; }
+- (BOOL)isLowPower { return NO; }
+- (BOOL)isRemovable { return NO; }
+- (BOOL)hasUnifiedMemory { return YES; }
+- (uint64_t)recommendedMaxWorkingSetSize { return 4ULL * 1024 * 1024 * 1024; }
+@end
+
+// ---------------------------------------------------------------------------
+// Debug helper: dump another app's bundle files into this app's Documents.
+// Create <home>/Documents/shim_dumpnative.txt containing one "src|dst" per line
+// (src = absolute source path, dst = path relative to Documents). Each src tree is
+// copied recursively into Documents/<dst>; on completion Documents/shim_dumpnative.done
+// is written and Documents/shim_dumpnative.txt is removed. Generic, no game knowledge.
+// ---------------------------------------------------------------------------
+static void ShimDumpTree(NSString *src, NSString *dst) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    BOOL isDir = NO;
+    if (![fm fileExistsAtPath:src isDirectory:&isDir]) {
+        NSLog(@"SHIM dump: missing %@", src);
+        return;
+    }
+    if (!isDir) {
+        NSData *d = [NSData dataWithContentsOfFile:src];
+        if (!d) { NSLog(@"SHIM dump: cannot read %@", src); return; }
+        [fm createDirectoryAtPath:[dst stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+        [d writeToFile:dst atomically:NO];
+        return;
+    }
+    NSDirectoryEnumerator *en = [fm enumeratorAtPath:src];
+    NSString *rel;
+    int ok = 0, bad = 0;
+    while ((rel = [en nextObject])) {
+        NSString *s = [src stringByAppendingPathComponent:rel];
+        NSString *d = [dst stringByAppendingPathComponent:rel];
+        BOOL dir = NO;
+        [fm fileExistsAtPath:s isDirectory:&dir];
+        if (dir) { [fm createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil]; continue; }
+        NSData *data = [NSData dataWithContentsOfFile:s];
+        if (!data) { bad++; continue; }
+        [fm createDirectoryAtPath:[d stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+        if ([data writeToFile:d atomically:NO]) ok++; else bad++;
+    }
+    NSLog(@"SHIM dump: %@ -> %@ ok=%d bad=%d", src, dst, ok, bad);
+}
+
+__attribute__((constructor)) static void ShimDumpNativeInit(void) {
+    NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+    NSString *marker = [docs stringByAppendingPathComponent:@"shim_dumpnative.txt"];
+    if (![[NSFileManager defaultManager] fileExistsAtPath:marker]) return;
+    NSString *spec = [NSString stringWithContentsOfFile:marker encoding:NSUTF8StringEncoding error:nil];
+    if (!spec) return;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSArray *lines = [spec componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+        for (NSString *line in lines) {
+            if (line.length == 0) continue;
+            NSRange bar = [line rangeOfString:@"|"];
+            if (bar.location == NSNotFound) continue;
+            NSString *src = [line substringToIndex:bar.location];
+            NSString *dst = [docs stringByAppendingPathComponent:[line substringFromIndex:bar.location + 1]];
+            ShimDumpTree(src, dst);
+        }
+        [[NSFileManager defaultManager] createFileAtPath:[docs stringByAppendingPathComponent:@"shim_dumpnative.done"]
+                                               contents:[NSData data] attributes:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:marker error:nil];
+        NSLog(@"SHIM dump: done");
+    });
+}

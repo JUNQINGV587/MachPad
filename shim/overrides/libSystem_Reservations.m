@@ -2,10 +2,12 @@
 // Opt-in (SHIMBoundedReservations). Never writes game code: it reads the calling function's
 // instructions to recognize a reserve helper, then grants a smaller anonymous mapping and
 // reports the granted bounds to that helper. Everything else passes through to mmap unchanged.
+#import "shimlog.h"
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <errno.h>
 #import <mach/mach.h>
+#import <mach/vm_map.h>
 #import <stdatomic.h>
 #import <sys/mman.h>
 
@@ -58,18 +60,38 @@ static void ShimDumpVM(void) {
         if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
         if (kr != KERN_SUCCESS) break;
         if (address - previousEnd >= (1ULL << 30))
-            NSLog(@"SHIM vm gap %#lx-%#lx %.1f GB", previousEnd, address, (address - previousEnd) / 1073741824.0);
+            SHIMLog(@"SHIM vm gap %#lx-%#lx %.1f GB", previousEnd, address, (address - previousEnd) / 1073741824.0);
         if (size >= (256ULL << 20))
-            NSLog(@"SHIM vm region %#lx-%#lx %.1f GB prot=%d/%d", address, address + size,
+            SHIMLog(@"SHIM vm region %#lx-%#lx %.1f GB prot=%d/%d", address, address + size,
                   size / 1073741824.0, info.protection, info.max_protection);
         if (!size || address > UINT64_MAX - size) break;
         previousEnd = address + size;
         address = previousEnd;
     }
-    NSLog(@"SHIM vm end %#lx", previousEnd);
+    SHIMLog(@"SHIM vm end %#lx", previousEnd);
 }
 
 typedef struct { void *base; size_t helperLength; } ShimMmapResult;
+
+// V8 pointer-compression cage wants one 4 GiB region aligned to 4 GiB. iOS's
+// default VA limit rejects V8's usual "reserve 8 GiB, then align down" dance,
+// so when V8's direct-aligned path asks for exactly 4 GiB PROT_NONE anonymous
+// memory, satisfy it at a known 4 GiB-aligned hole; everything else passes on.
+static BOOL ShimV8CageMap(size_t len, int prot, int flags, void **out) {
+    if (len != (4ULL << 30) || prot != PROT_NONE ||
+        (flags & (MAP_PRIVATE | MAP_ANON | MAP_NORESERVE)) != (MAP_PRIVATE | MAP_ANON | MAP_NORESERVE))
+        return NO;
+    for (uintptr_t candidate = 0x200000000ULL; candidate < 0x1000000000ULL; candidate += 0x100000000ULL) {
+        void *p = ShimRealMmap((void *)candidate, len, prot, flags, -1, 0);
+        if (p == MAP_FAILED) continue;
+        if (((uintptr_t)p & 0xFFFFFFFFULL) == 0) {
+            *out = p;
+            return YES;
+        }
+        munmap(p, len);
+    }
+    return NO;
+}
 
 __attribute__((used, noinline))
 static ShimMmapResult ShimMmapReservation(void *addr, size_t len, int prot, int flags, int fd,
@@ -78,6 +100,13 @@ static ShimMmapResult ShimMmapReservation(void *addr, size_t len, int prot, int 
     dispatch_once(&once, ^{
         ShimRealMmap = dlsym(dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY), "mmap");
     });
+    if (fd == -1 && !off) {
+        void *cage = NULL;
+        if (ShimV8CageMap(len, prot, flags, &cage)) {
+            SHIMLog(@"SHIM v8 cage mmap 4 GiB -> %p", cage);
+            return (ShimMmapResult){cage, 0};
+        }
+    }
     size_t actual = len;
     if (!addr && fd == -1 && !off && prot == (PROT_READ | PROT_WRITE) &&
         flags == (MAP_PRIVATE | MAP_ANON) && len >= (8ULL << 30) && ShimBoundedReservations()) {
@@ -85,24 +114,75 @@ static ShimMmapResult ShimMmapReservation(void *addr, size_t len, int prot, int 
         if (helperLength == len && !(len & ((8ULL << 30) - 1)) && ShimReservationCaller(caller)) {
             actual = len / 4;
         } else {
-            NSLog(@"SHIM reserve unchanged len=%zu caller=%p (unsupported helper or size)", len, (void *)caller);
+            SHIMLog(@"SHIM reserve unchanged len=%zu caller=%p (unsupported helper or size)", len, (void *)caller);
         }
     }
     void *base = ShimRealMmap(addr, actual, prot, flags, fd, off);
     if (base == MAP_FAILED) {
         int error = errno;
-        NSLog(@"SHIM mmap FAILED requested=%zu mapped=%zu prot=0x%x flags=0x%x fd=%d errno=%d",
+        SHIMLog(@"SHIM mmap FAILED requested=%zu mapped=%zu prot=0x%x flags=0x%x fd=%d errno=%d",
               len, actual, prot, flags, fd, error);
         ShimDumpVM();
         errno = error;
         return (ShimMmapResult){base, 0};
     }
     if (actual != len) {
-        NSLog(@"SHIM reserve bounded %.0f -> %.0f GiB base=%p end=%p caller=%p",
+        SHIMLog(@"SHIM reserve bounded %.0f -> %.0f GiB base=%p end=%p caller=%p",
               len / 1073741824.0, actual / 1073741824.0, base, (char *)base + actual, (void *)caller);
         return (ShimMmapResult){base, actual};
     }
     return (ShimMmapResult){base, 0};
+}
+
+
+// V8's code pages on iOS: switching an executable page from RW(RWX) to RX can fail;
+// fall back to RWX so JIT code stays executable.
+static int (*ShimRealMprotect)(void *, size_t, int);
+__attribute__((visibility("default")))
+int mprotect(void *addr, size_t len, int prot) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ShimRealMprotect = (int (*)(void *, size_t, int))dlsym(
+            dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY), "mprotect");
+    });
+    int r = ShimRealMprotect(addr, len, prot);
+    if (r != 0) {
+        int original = errno;
+        vm_address_t region = (vm_address_t)addr;
+        vm_size_t rsize = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &region, &rsize,
+            VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &count, &object);
+        int curProt = kr == KERN_SUCCESS ? info.protection : -1;
+        int maxProt = kr == KERN_SUCCESS ? info.max_protection : -1;
+        // On iOS, RWX JIT pages refuse mprotect RX with EACCES. If the page is
+        // already writable+executable, leaving it as-is satisfies the call.
+        if (curProt >= 0 && (curProt & VM_PROT_EXECUTE) && (curProt & VM_PROT_WRITE) &&
+            prot == (PROT_READ | PROT_EXEC)) {
+            SHIMLog(@"SHIM mprotect keep RWX addr=%p len=%zu cur=%d max=%d errno=%d",
+                  addr, len, curProt, maxProt, original);
+            return 0;
+        }
+        int rwx = prot | PROT_WRITE;
+        if (rwx != prot) {
+            r = ShimRealMprotect(addr, len, rwx);
+            if (r == 0) {
+                SHIMLog(@"SHIM mprotect RWX fallback ok addr=%p len=%zu prot=%d (errno=%d)",
+                      addr, len, prot, original);
+                return 0;
+            }
+            errno = original;
+        }
+        kern_return_t mkr = vm_protect(mach_task_self(), (vm_address_t)addr,
+            (vm_size_t)len, FALSE, prot);
+        SHIMLog(@"SHIM mprotect FAILED addr=%p len=%zu prot=%d errno=%d cur=%d max=%d mach_prot=%d",
+              addr, len, prot, errno, curProt, maxProt, mkr);
+        if (mkr == KERN_SUCCESS) return 0;
+        errno = original;
+    }
+    return r;
 }
 
 #if defined(__arm64__)
@@ -127,3 +207,16 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
     return ShimMmapReservation(addr, len, prot, flags, fd, off, 0, 0).base;
 }
 #endif
+
+// Force V8 into interpreter-only mode: iOS refuses to make previously
+// writable code-range pages executable (mprotect RX returns EACCES and the
+// mapping's max_protection lacks VM_PROT_EXECUTE). V8 still supports --jitless,
+// which avoids creating executable code pages altogether.
+__attribute__((constructor))
+static void ShimV8Jitless(void) {
+    void *flag = dlsym(RTLD_DEFAULT, "_ZN2v88internal12FLAG_jitlessE");
+    if (flag) {
+        *(volatile unsigned char *)flag = 1;
+        SHIMLog(@"SHIM v8 jitless flag set");
+    }
+}

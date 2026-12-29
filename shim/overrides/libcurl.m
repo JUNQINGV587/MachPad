@@ -1,6 +1,7 @@
 // libcurl: a system library on macOS, absent on iOS. Converted apps run with the network
 // blocked (SHIMBlockNetwork), so this stand-in accepts handles and options and fails every
 // transfer with CURLE_COULDNT_CONNECT, which games treat as "offline".
+#import "shimlog.h"
 #import <Foundation/Foundation.h>
 #include <stdarg.h>
 
@@ -21,7 +22,7 @@ EXPORT int curl_easy_getinfo(void *h, int info, ...) {
     return CURLE_OK;
 }
 EXPORT int curl_easy_perform(void *h) {
-    static int n; if (!n++) NSLog(@"SHIM curl: network disabled, transfers fail");
+    static int n; if (!n++) SHIMLog(@"SHIM curl: network disabled, transfers fail");
     return CURLE_COULDNT_CONNECT;
 }
 EXPORT void curl_easy_cleanup(void *h) { free(h); }
