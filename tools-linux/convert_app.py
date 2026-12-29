@@ -375,8 +375,19 @@ def build_shim(name, missing_p, kinds_p, hand_classes, target, foreign_p, out, s
     return dylib, cmd, srcs, len(missing_p)
 
 
+def mac_root_name(value):
+    """Validate --mac-root: one output path component, [A-Za-z0-9._-]+, and never
+    '.' or '..' (those would alias or escape the output root). Runs as the argparse
+    type= converter, so a bad value fails with an argparse error before any output
+    directory is touched."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", value) or value in (".", ".."):
+        raise argparse.ArgumentTypeError(
+            f"--mac-root must match [A-Za-z0-9._-]+ and not be '.' or '..' (got {value!r})")
+    return value
+
+
 def main():
-    global TMP
+    global TMP, MAC_ROOT
     ap = argparse.ArgumentParser()
     ap.add_argument("mac_app"); ap.add_argument("out_app"); ap.add_argument("bundle_id")
     ap.add_argument("--ipa", action="store_true", help="also write <out>.ipa (Payload/<app>)")
@@ -409,6 +420,9 @@ def main():
     ap.add_argument("--main-executable", metavar="NAME",
                     help="use Contents/MacOS/NAME as the main executable instead of CFBundleExecutable "
                          "(apps whose CFBundleExecutable is a launcher)")
+    ap.add_argument("--mac-root", metavar="NAME", default="Mac", type=mac_root_name,
+                    help="name of the Mac-layout root directory written into the output (default: Mac); "
+                         "set it to <Exe>.app so the engine sees a real app bundle layout")
     # `rebuild-shim` is dispatched before this parser runs (see __main__); it is
     # registered here only so --help lists it. The positional conversion form is
     # unchanged: exactly mac_app/out_app/bundle_id (+options) still parses as before.
@@ -417,6 +431,8 @@ def main():
                    help="incremental shim rebuild pipeline: gap->compile->gate->swap->sign->mini->install->smoke "
                         "(run it as: convert_app.py rebuild-shim --help)")
     a = ap.parse_args()
+    MAC_ROOT = a.mac_root  # every later MAC_ROOT step follows: copy/layout, rpath/dep rewrite,
+                           # Info.plist SHIMMacRoot, steam stub, ...
     out = os.path.abspath(a.out_app)
     TMP = os.path.dirname(out)
     if a.entitlement or a.keep_original:
