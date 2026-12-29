@@ -898,6 +898,81 @@ EXPORT int _NSGetExecutablePath(char *out, uint32_t *size) {
     strlcpy(out, path, *size);
     return 0;
 }
+
+// MARK: Image-name APIs: _dyld_get_image_name(0) / proc_pidpath(self) / dladdr(main image).
+// The engine also locates its executable through these three (the real binary imports all of
+// them), and the iOS layout (<bundle>/<exe>) leaks into every path-derived name. Report the
+// same Mac-layout fake path the _NSGetExecutablePath hook above builds --
+// <real bundle dir>/<macRoot>/Contents/MacOS/<exe basename> -- cached once for the process
+// (static storage, so the returned const char* stays valid). Without SHIMMacRoot, or when the
+// real exe path cannot be read, nothing is replaced and the real functions answer as before.
+// Pure C + RealLibc, like the config section above: these can run during dyld initialization
+// (no Foundation/NSLog), and RealLibc resolves the real implementations from libSystem's own
+// image -- never this shim's exports, so there is no recursion.
+static char gFakeExe[PATH_MAX];    // the fake path; "" when unavailable
+static char gRealExe[PATH_MAX];    // the real exe path (dladdr comparison); "" when unavailable
+static void ShimFakeExeInit(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ShimConfigLoad();
+        const char *root = gShimCfg.macRoot;
+        if (!root) return;                                     // no macRoot: keep the real paths
+        char exe[PATH_MAX]; uint32_t n = sizeof exe;
+        int (*realNSGEP)(char *, uint32_t *) = RealLibc("_NSGetExecutablePath");
+        if (!realNSGEP || realNSGEP(exe, &n) != 0) return;     // keep the real paths
+        strlcpy(gRealExe, exe, sizeof gRealExe);
+        char dir[PATH_MAX];                                    // dirname(exe) = the real bundle dir
+        strlcpy(dir, exe, sizeof dir);
+        char *slash = strrchr(dir, '/');
+        if (!slash) dir[0] = '\0';
+        else if (slash == dir) dir[1] = '\0';
+        else *slash = '\0';
+        if (!dir[0]) return;
+        const char *name = strrchr(exe, '/');
+        name = name ? name + 1 : exe;
+        snprintf(gFakeExe, sizeof gFakeExe, "%s/%s/Contents/MacOS/%s", dir, root, name);
+    });
+}
+static const char *ShimFakeExePath(void) {
+    ShimFakeExeInit();
+    return gFakeExe[0] ? gFakeExe : NULL;
+}
+
+EXPORT const char *_dyld_get_image_name(uint32_t index) {
+    REAL(const char *, "_dyld_get_image_name", uint32_t);
+    if (index == 0) {                                          // index 0 is the main executable
+        const char *fake = ShimFakeExePath();
+        if (fake) return fake;
+    }
+    return real(index);
+}
+
+// The iOS SDK ships no <libproc.h>; declare the prototype here (same signature as macOS).
+int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
+EXPORT int proc_pidpath(int pid, void *buffer, uint32_t buffersize) {
+    REAL(int, "proc_pidpath", int, void *, uint32_t);
+    if (pid == getpid()) {
+        const char *fake = ShimFakeExePath();
+        size_t len = fake ? strlen(fake) + 1 : 0;
+        if (len && buffersize >= len) { memcpy(buffer, fake, len); return (int)len; }
+        // Too small for the fake path: fall through to the real function, which writes the real
+        // path -- the caller still gets a valid answer instead of a failure code.
+    }
+    return real(pid, buffer, buffersize);
+}
+
+EXPORT int dladdr(const void *addr, Dl_info *info) {
+    REAL(int, "dladdr", const void *, Dl_info *);
+    int r = real(addr, info);
+    if (r != 0 || !info) return r;
+    // Swap only the main executable's dli_fname for the fake path; dli_fbase/dli_sname/
+    // dli_saddr keep the real values. The SHIM FAULT logging below calls dladdr and prints the
+    // basename, which is unchanged (the fake path ends in the same basename).
+    const char *fake = ShimFakeExePath();
+    if (fake && gRealExe[0] && info->dli_fname && !strcmp(info->dli_fname, gRealExe))
+        info->dli_fname = fake;
+    return r;
+}
 // Foundation's chdir doesn't come through the export above (No Man's Sky: changeCurrentDirectoryPath:
 // <bundle>/Contents/Resources/GAMEDATA, then opens gpu.cfg relative to it).
 static BOOL ShimChangeDir(id self, SEL _cmd, NSString *path) { return chdir(path.fileSystemRepresentation) == 0; }
