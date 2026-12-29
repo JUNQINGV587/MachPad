@@ -1,6 +1,8 @@
 __pycache__/
 *.pyc
 .DS_Store
+# local agent notes stay out of git
+AGENTS.md
 # signing material and build outputs never go in git
 *.mobileprovision
 *.p12
