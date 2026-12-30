@@ -1,0 +1,81 @@
+{
+  "transport": {
+    "mode": "local"
+  },
+  "pymobiledevice3": ["pymobiledevice3"],
+  "bundle_id": "com.example.app",
+  "process_name": "ExampleApp",
+  "launch": {
+    "argv_template": ["developer", "dvt", "launch", "--stream", "{bundle_id}"],
+    "timeout_s": 60
+  },
+  "self_check": {
+    "version_argv": ["--version"],
+    "device_argv": ["usbmux", "list"],
+    "installed_apps_argv": ["apps", "list"],
+    "crash_list_argv": ["crash", "ls"]
+  },
+  "timeouts": {
+    "initial_s": 30,
+    "total_s": 300,
+    "per_command_s": 60,
+    "poll_s": 2
+  },
+  "input_hook": {
+    "path": "Documents/verify_input.txt",
+    "clear_first": true,
+    "actions": [
+      "tap 0.5 0.5",
+      "swipe 0.2 0.8 0.8 0.2",
+      "key Escape"
+    ]
+  },
+  "steps": [
+    { "type": "launch_and_wait" },
+    { "type": "wait", "seconds": 3 },
+    { "type": "screenshot", "name": "home" },
+    { "type": "input" },
+    { "type": "wait", "seconds": 2 },
+    { "type": "process_alive", "expect_alive": true },
+    {
+      "type": "screen_compare",
+      "reference": "home.png",
+      "mode": "changed",
+      "min_diff_ratio": 0.01
+    },
+    { "type": "input", "text": "key Escape" },
+    { "type": "screenshot", "name": "after_input" },
+    {
+      "type": "screen_compare",
+      "reference": "after_input.png",
+      "mode": "match",
+      "max_diff_ratio": 0.05,
+      "region": [0, 0, 100, 100]
+    },
+    {
+      "type": "overlay_absent",
+      "reference": "blocker_template.png",
+      "max_diff_ratio": 0.02
+    },
+    { "type": "crash_check" },
+    {
+      "type": "log_check",
+      "source": "app.log",
+      "expect": ["READY"],
+      "forbid": ["FATAL", "CRASHED"]
+    }
+  ],
+  "screenshot_argv_template": ["developer", "dvt", "screenshot", "{path}"],
+  "logs": [
+    { "remote_path": "Documents/app.log", "save_as": "app.log" }
+  ],
+  "crash_rules": {
+    "patterns": ["ExampleApp", "SIGSEGV", "SIGABRT"]
+  },
+  "crash_pull_reports": true,
+  "crash_pull_argv_template": ["crash", "pull", "{name}", "{out_dir}"],
+  "cleanup": {
+    "files": ["Documents/verify_input.txt"],
+    "stop_process": true
+  }
+}

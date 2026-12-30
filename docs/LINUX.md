@@ -251,6 +251,117 @@ Expected log: `PROBE device OK queue OK layer OK`, `PROBE runtime shader OK`, `P
 - Apple's license restricts use of Xcode and its SDKs to Apple hardware; running them on Linux is a grey area.
   Use your own devices and copies; do not redistribute IPAs.
 
+## 8. Device regression checks (`tools-linux/device_verify.py`)
+
+A reusable, app-agnostic regression harness that drives an installed app on a
+paired device through a scripted scenario and fails loudly when anything
+deviates. Every behaviour is declared in a JSON scenario — no device, bundle
+id, coordinate, hostname or app name is baked into the tool — so the same
+script verifies any app running under the shim.
+
+### Prerequisites
+
+- A paired device reachable over USB (`usbmuxd` + libimobiledevice, §1) and
+  `pymobiledevice3` on `PATH` (or the exact command in the scenario's
+  `pymobiledevice3` key).
+- Python 3.11+ and **Pillow** for the screenshot/screen-comparison steps
+  (`python3 -m pip install Pillow`). Without Pillow those steps fail
+  explicitly — they never silently pass.
+- For `transport.mode: "ssh"`: a host that can see the device over SSH, plus
+  either an `identity_file` or a `password_file`. The password is handed to
+  ssh via `SSH_ASKPASS` and never appears in a command line.
+
+### Running a check
+
+```bash
+python3 tools-linux/device_verify.py run \
+    --scenario tools-linux/examples/device_walkthrough.example.json \
+    --artifacts ./artifacts
+```
+
+Exit codes: `0` pass · `1` verification failure (a step, a crash rule or the
+final crash gate failed) · `2` usage/IO error (e.g. missing scenario file) ·
+`3` self-check failure or invalid scenario · `4` internal error. A non-zero
+exit always means "not verified"; the tool never degrades a failure into a
+pass. `--help` prints the usage.
+
+### Scenario schema
+
+`bundle_id` and a non-empty `steps` list are required; everything else has a
+sane default. Unknown keys are rejected, so typos fail fast instead of being
+ignored.
+
+| key | meaning |
+|---|---|
+| `bundle_id` | bundle id of the app under test (required) |
+| `process_name` | process name used by `cleanup.stop_process` |
+| `transport` | `{"mode": "local"}` (default) or `{"mode": "ssh", "ssh": {...}}` |
+| `transport.ssh` | `host`, `user`, `port`, `identity_file`/`password_file`, `extra_options`, `remote_scratch` |
+| `pymobiledevice3` | command prefix, default `["pymobiledevice3"]` |
+| `launch` | `argv_template` (default `["developer","dvt","launch","--stream","{bundle_id}"]`) and `timeout_s` |
+| `self_check` | overrides for the version/device/installed-apps/crash-list probes |
+| `timeouts` | `initial_s` (launch wait, default 120), `total_s` (hard stop, default 900), `per_command_s` (default 120), `poll_s` (default 2) |
+| `input_hook` | `path` (container-relative), `actions`, `clear_first` |
+| `steps` | ordered list of check steps (below) |
+| `screenshot_argv_template` | default screenshot command; `{path}` placeholder |
+| `logs` | `[{remote_path, save_as, argv_template?}]` pulled for `log_check` |
+| `crash_rules` | `patterns`: regexes; a new crash matching any pattern fails |
+| `crash_pull_reports` / `crash_pull_argv_template` | pull matching crash reports into `artifacts/crashes/` |
+| `cleanup` | `files`: container-relative whitelist; `stop_process`: kill `process_name` |
+
+Templates use placeholders: `{bundle_id}` / `{process_name}` everywhere,
+`{path}` for screenshot targets, `{remote}` / `{local}` for log pulls,
+`{name}` / `{out_dir}` for crash pulls.
+
+Step types:
+
+- `launch_and_wait` — launch, then poll the process id until alive or
+  `initial_s` expires.
+- `wait` — `seconds`.
+- `screenshot` — `name` (saved under `artifacts/screenshots/`), optional
+  `argv_template`.
+- `input` — `text`, or the next queued `input_hook.actions` entry when
+  `text` is absent; optional `clear_first`. The hook file is pushed into the
+  app container at `input_hook.path`.
+- `process_alive` — `expect_alive` (default true).
+- `screen_compare` — `reference` image, `mode: match` (default; fails when
+  the diff ratio exceeds `max_diff_ratio`, default 0.05) or `changed` (fails
+  when the diff ratio is below `min_diff_ratio`, default 0.01); optional
+  `region [x, y, w, h]` and `pixel_tolerance` (default 24).
+- `overlay_absent` — fails when the screen still matches `reference`
+  (diff ratio ≤ `max_diff_ratio`, default 0.02), i.e. a known blocker
+  overlay is still on screen.
+- `crash_check` — fails on crash reports that are new since the baseline and
+  match `crash_rules.patterns`.
+- `log_check` — `source` (a `logs[].save_as`) or inline `remote_path`;
+  `expect` substrings must be present, `forbid` substrings must be absent.
+
+Screenshot references resolve against `artifacts/screenshots/`, then the
+artifacts dir, then as a given path.
+
+### Artifacts
+
+Under `--artifacts`: `transcript.log` (every command with exit code and
+output tail; `password=`/`token=`/`api_key=`-style values are redacted),
+`screenshots/`, `logs/`, `crash_baseline.txt`, `crash_new.txt`, and
+`summary.json` (per-step status, crash delta, cleanup report, verdict line).
+
+### Crash deltas, not crash counts
+
+Crash reports that already existed **before** the run are recorded as a
+baseline and never fail the check; only reports that appear during the run
+and match `crash_rules.patterns` do. A final crash gate re-checks after the
+last step, so a crash that lands late still fails the run.
+
+### Cleanup boundary
+
+Cleanup only touches what the scenario declares: the `cleanup.files`
+whitelist (an empty file is pushed to those container paths) and, with
+`stop_process`, the declared `process_name`. It never uninstalls, never
+wipes the data container, and never touches undeclared paths. Cleanup runs on
+success and on failure; a cleanup error is reported but never masks the
+verdict.
+
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`

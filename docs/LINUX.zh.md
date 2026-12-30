@@ -225,6 +225,102 @@ idevicesyslog -u <UDID> | grep PROBE
 - USB 最稳。`xtool --network` 需要带 Wi-Fi 的 `usbmuxd`（如 usbmuxd2）且先做过 USB 配对；Debian 的 usbmuxd 无网络支持。
 - Apple 许可条款限制 Xcode 及其 SDK 只能在 Apple 硬件上使用，Linux 上运行属灰色地带。仅限自有设备/自有正版，不要再分发 IPA。
 
+## 8. 真机回归验证（`tools-linux/device_verify.py`）
+
+可复用、与应用无关的回归验证工具：按脚本化场景驱动已安装的应用跑在配对设备上，
+任何偏离都会明确报错。所有行为都在 JSON 场景里声明——工具本身不内置任何设备、
+bundle id、坐标、主机名或应用名——因此同一套脚本可以验证 shim 上运行的任何应用。
+
+### 前提
+
+- 通过 USB 可达的已配对设备（`usbmuxd` + libimobiledevice，见 §1），且 `PATH`
+  中有 `pymobiledevice3`（或场景 `pymobiledevice3` 键指定的确切命令）。
+- Python 3.11+，截图/屏幕对比步骤需要 **Pillow**
+  （`python3 -m pip install Pillow`）。缺 Pillow 时这些步骤会明确失败——绝不静默通过。
+- `transport.mode: "ssh"` 时：需要一台能经 SSH 看到设备的主机，以及
+  `identity_file` 或 `password_file` 之一。密码经 `SSH_ASKPASS` 交给 ssh，
+  绝不会出现在命令行里。
+
+### 运行验证
+
+```bash
+python3 tools-linux/device_verify.py run \
+    --scenario tools-linux/examples/device_walkthrough.example.json \
+    --artifacts ./artifacts
+```
+
+退出码：`0` 通过 · `1` 验证失败（某步骤、崩溃规则或最终崩溃闸门失败）·
+`2` 用法/IO 错误（如场景文件缺失）· `3` 自检失败或场景非法 · `4` 内部错误。
+非零退出永远意味着「未通过验证」；工具绝不会把失败降级为通过。`--help` 打印用法。
+
+### 场景 schema
+
+`bundle_id` 与非空 `steps` 列表必填；其余都有合理默认值。未知键会被拒绝，
+拼写错误会快速失败而不是被忽略。
+
+| 键 | 含义 |
+|---|---|
+| `bundle_id` | 被测应用的 bundle id（必填） |
+| `process_name` | `cleanup.stop_process` 使用的进程名 |
+| `transport` | `{"mode": "local"}`（默认）或 `{"mode": "ssh", "ssh": {...}}` |
+| `transport.ssh` | `host`、`user`、`port`、`identity_file`/`password_file`、`extra_options`、`remote_scratch` |
+| `pymobiledevice3` | 命令前缀，默认 `["pymobiledevice3"]` |
+| `launch` | `argv_template`（默认 `["developer","dvt","launch","--stream","{bundle_id}"]`）与 `timeout_s` |
+| `self_check` | 版本/设备/已装应用/崩溃列表探测命令的覆盖项 |
+| `timeouts` | `initial_s`（启动等待，默认 120）、`total_s`（硬停，默认 900）、`per_command_s`（默认 120）、`poll_s`（默认 2） |
+| `input_hook` | `path`（容器内相对路径）、`actions`、`clear_first` |
+| `steps` | 有序的检查步骤列表（见下） |
+| `screenshot_argv_template` | 默认截图命令；`{path}` 占位符 |
+| `logs` | `[{remote_path, save_as, argv_template?}]`，供 `log_check` 拉取 |
+| `crash_rules` | `patterns`：正则；新增崩溃命中任一正则即失败 |
+| `crash_pull_reports` / `crash_pull_argv_template` | 把命中的崩溃报告拉取到 `artifacts/crashes/` |
+| `cleanup` | `files`：容器内相对路径白名单；`stop_process`：杀掉 `process_name` |
+
+模板占位符：处处可用 `{bundle_id}` / `{process_name}`，截图目标用 `{path}`，
+日志拉取用 `{remote}` / `{local}`，崩溃拉取用 `{name}` / `{out_dir}`。
+
+步骤类型：
+
+- `launch_and_wait` —— 启动，然后轮询进程 id，直到存活或 `initial_s` 超时。
+- `wait` —— `seconds`。
+- `screenshot` —— `name`（保存到 `artifacts/screenshots/`），可选
+  `argv_template`。
+- `input` —— `text`，或当 `text` 缺省时取 `input_hook.actions` 的下一条队列；
+  可选 `clear_first`。钩子文件会被推送到应用容器的 `input_hook.path`。
+- `process_alive` —— `expect_alive`（默认 true）。
+- `screen_compare` —— `reference` 参考图，`mode: match`（默认；差异比例超过
+  `max_diff_ratio`（默认 0.05）即失败）或 `changed`（差异比例低于
+  `min_diff_ratio`（默认 0.01）即失败）；可选 `region [x, y, w, h]` 与
+  `pixel_tolerance`（默认 24）。
+- `overlay_absent` —— 当屏幕仍与 `reference` 匹配（差异比例 ≤
+  `max_diff_ratio`，默认 0.02）时失败，即已知的遮挡层仍在屏幕上。
+- `crash_check` —— 当出现相对基线新增、且命中 `crash_rules.patterns` 的崩溃
+  报告时失败。
+- `log_check` —— `source`（某个 `logs[].save_as`）或内联 `remote_path`；
+  `expect` 子串必须存在，`forbid` 子串必须不存在。
+
+截图参考图依次在 `artifacts/screenshots/`、artifacts 目录、以及按给定路径解析。
+
+### 产物
+
+`--artifacts` 下：`transcript.log`（每条命令含退出码与输出尾部；
+`password=`/`token=`/`api_key=` 之类的值会脱敏）、`screenshots/`、`logs/`、
+`crash_baseline.txt`、`crash_new.txt`，以及 `summary.json`（逐步状态、崩溃
+增量、清理报告、结论行）。
+
+### 崩溃看增量，不看总数
+
+运行**之前**已存在的崩溃报告会记为基线，永远不会让检查失败；只有运行期间
+新增、且命中 `crash_rules.patterns` 的报告才会。最终崩溃闸门会在最后一步之后
+再查一次，因此晚到的崩溃仍会让本次运行失败。
+
+### 清理边界
+
+清理只触碰场景声明的内容：`cleanup.files` 白名单（向这些容器路径推送一个空
+文件），以及 `stop_process` 时声明的 `process_name`。它绝不卸载、绝不清空数据
+容器、绝不触碰未声明的路径。清理在成功与失败时都会运行；清理错误会被记录，
+但绝不会掩盖结论。
+
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`
