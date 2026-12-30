@@ -1279,11 +1279,12 @@ static void ShimSceneScreensizeOp(void) {
 static void ShimSceneOrientOp(NSString *which) {
     UIWindowScene *scene = ShimActiveWindowScene();
     if (!scene) { SHIMLog(@"SHIM scene orient: no window scene"); return; }
-    Class prefsClass = nil;
-    if (@available(iOS 16.0, *)) prefsClass = UIWindowSceneGeometryPreferencesIOS.class;
-    id prefs = nil;
-    if (prefsClass && [prefsClass instancesRespondToSelector:@selector(setInterfaceOrientations:)]) {
-        prefs = [[prefsClass alloc] init];
+    // requestGeometryUpdateWithPreferences:errorHandler: must run on the main
+    // thread; the debug poll normally arrives there, but the pump may run on a
+    // fiber, so hop onto the main queue when we are not already there.
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ ShimSceneOrientOp(which); });
+        return;
     }
     UIInterfaceOrientationMask mask;
     if ([which isEqualToString:@"l"]) mask = UIInterfaceOrientationMaskLandscapeLeft;
@@ -1291,16 +1292,46 @@ static void ShimSceneOrientOp(NSString *which) {
     else if ([which isEqualToString:@"p"]) mask = UIInterfaceOrientationMaskPortrait;
     else if ([which isEqualToString:@"u"]) mask = UIInterfaceOrientationMaskPortraitUpsideDown;
     else { SHIMLog(@"SHIM scene orient: unknown target %@ (want l|r|p|u)", which); return; }
-    if (prefs) [prefs setInterfaceOrientations:mask];
     SEL sel = @selector(requestGeometryUpdateWithPreferences:errorHandler:);
     if (![scene respondsToSelector:sel]) {
         SHIMLog(@"SHIM scene orient: requestGeometryUpdate unavailable on this iOS version");
         return;
     }
-    NSError *err = nil;
-    ((void (*)(id, SEL, id, void *))objc_msgSend)(scene, sel, prefs, (void *)&err);
-    if (err) SHIMLog(@"SHIM scene orient: geometry update failed domain=%@ code=%ld", err.domain, (long)err.code);
-    else SHIMLog(@"SHIM scene orient: requested %@ (mask %lu)", which, (unsigned long)mask);
+    // Preferences: prefer the designated initWithInterfaceOrientations:
+    // initializer, then init + setInterfaceOrientations:. Never pass nil:
+    // requestGeometryUpdateWithPreferences: fails (or worse) on nil prefs.
+    id prefs = nil;
+    Class prefsClass = nil;
+    if (@available(iOS 16.0, *)) prefsClass = UIWindowSceneGeometryPreferencesIOS.class;
+    if (prefsClass) {
+        SEL initSel = @selector(initWithInterfaceOrientations:);
+        if ([prefsClass instancesRespondToSelector:initSel]) {
+            prefs = ((id (*)(id, SEL))objc_msgSend)(prefsClass, sel_registerName("alloc"));
+            if (prefs) prefs = ((id (*)(id, SEL, UIInterfaceOrientationMask))objc_msgSend)
+                (prefs, initSel, mask);
+        }
+        if (!prefs) {
+            SEL setSel = @selector(setInterfaceOrientations:);
+            if ([prefsClass instancesRespondToSelector:setSel]) {
+                prefs = ((id (*)(id, SEL))objc_msgSend)(prefsClass, sel_registerName("alloc"));
+                if (prefs) ((void (*)(id, SEL, UIInterfaceOrientationMask))objc_msgSend)
+                    (prefs, setSel, mask);
+            }
+        }
+    }
+    if (!prefs) {
+        SHIMLog(@"SHIM scene orient: geometry preferences unsupported on this iOS; skipping");
+        return;
+    }
+    // The fourth argument is a completion block (void(^)(NSError *)), not a
+    // pointer to an NSError: a real block here, ARC-retained for the duration
+    // of the call. Passing &err used to crash when UIKit invoked the handler.
+    void (^handler)(NSError *) = ^(NSError *e) {
+        if (e) SHIMLog(@"SHIM scene orient: geometry update failed domain=%@ code=%ld", e.domain, (long)e.code);
+        else SHIMLog(@"SHIM scene orient: geometry update completed");
+    };
+    ((void (*)(id, SEL, id, id))objc_msgSend)(scene, sel, prefs, handler);
+    SHIMLog(@"SHIM scene orient: requested %@ (mask %lu)", which, (unsigned long)mask);
 }
 
 @implementation NSWindowController

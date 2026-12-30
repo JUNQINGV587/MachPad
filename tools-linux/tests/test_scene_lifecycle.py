@@ -142,6 +142,45 @@ class SceneLifecycleTest(unittest.TestCase):
         self.assertIn("requestGeometryUpdateWithPreferences", src)
         self.assertIn("UIWindowSceneGeometryPreferencesIOS", src)
 
+
+    def test_shim_orient_op_uses_block_error_handler(self):
+        src = self.test_appkit_m_identical_across_trees()
+        # Card 15c regression: the fourth argument of
+        # requestGeometryUpdateWithPreferences:errorHandler: is a completion
+        # block, never the address of an NSError. Passing &err made UIKit
+        # crash (EXC_BAD_ACCESS) when it invoked the handler.
+        self.assertNotIn("(void *)&err", src)
+        self.assertNotIn("(void*)&err", src)
+        # A real block handler with the NSError parameter must exist.
+        self.assertIn("void (^handler)(NSError *)", src)
+        self.assertIn("geometry update completed", src)
+        self.assertIn("geometry update failed", src)
+        # The msgSend cast passes both objects as id, not void*.
+        self.assertIn("((void (*)(id, SEL, id, id))objc_msgSend)(scene, sel, prefs, handler)", src)
+
+    def test_shim_orient_op_prefs_nil_guard(self):
+        src = self.test_appkit_m_identical_across_trees()
+        # Preferences must never be nil at the call: prefer the designated
+        # initializer (respondsToSelector-guarded), fall back to init +
+        # setInterfaceOrientations:, and bail out with a log when neither
+        # exists instead of calling requestGeometryUpdate with nil prefs.
+        self.assertIn("initWithInterfaceOrientations:", src)
+        self.assertIn("setInterfaceOrientations:", src)
+        self.assertIn("geometry preferences unsupported", src)
+        seg = src[src.index("static void ShimSceneOrientOp"):]
+        seg = seg[:seg.index("@implementation NSWindowController")]
+        guard = seg.index("if (!prefs)")
+        call = seg.index("objc_msgSend)(scene, sel, prefs, handler)")
+        self.assertLess(guard, call, "nil-prefs guard must precede the call")
+
+    def test_shim_orient_op_runs_on_main_thread(self):
+        src = self.test_appkit_m_identical_across_trees()
+        seg = src[src.index("static void ShimSceneOrientOp"):]
+        seg = seg[:seg.index("@implementation NSWindowController")]
+        # requestGeometryUpdateWithPreferences: requires the main thread; the
+        # op must hop onto the main queue when polled off it.
+        self.assertIn("[NSThread isMainThread]", seg)
+        self.assertIn("dispatch_async(dispatch_get_main_queue()", seg)
     def test_no_forbidden_content(self):
         src = self.test_appkit_m_identical_across_trees()
         for path in PLISTS:
