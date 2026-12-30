@@ -687,8 +687,42 @@ int IOHIDDeviceClose(IOHIDDeviceRef ref, uint32_t options) {
 }
 __attribute__((visibility("default")))
 int IOHIDDeviceSetReport(IOHIDDeviceRef ref, int type, long id, const uint8_t *report, long len) {
-    (void)ref; (void)type; (void)id; (void)report; (void)len;
-    return -1;
+    // SDL HIDAPI rumble (and other output/feature reports) land here. Best effort:
+    // fire the shared haptics helper exported by libShim_ForceFeedback (resolved
+    // lazily via dlsym — the two shim dylibs stay independent) and report success,
+    // so a game's rumble path completes instead of logging send errors. GetReport
+    // stays a -1 stub: capability probes keep answering "no report" (the app's
+    // behaviour against the stub build is unchanged).
+    ShimHIDDevState *d = ShimHidDev(ref);
+    int any = 0;
+    if (report) for (long i = 0; i < len; i++) if (report[i]) { any = 1; break; }
+    if (any) {
+        typedef int (*ShimHapticsFireFn)(float, float, double);
+        static ShimHapticsFireFn fire = NULL;
+        if (!fire) fire = (ShimHapticsFireFn)dlsym(RTLD_DEFAULT, "ShimHapticsFire");
+        if (fire) {
+            // [recon] motor-byte heuristic: gamepad rumble reports carry the motor
+            // intensities as raw 0..255 bytes; Xbox-style layouts put them at [2]/[3],
+            // anything else degrades to the last byte for both motors. The raw payload
+            // is logged (debug channel) so on-device runs can refine the mapping.
+            float low = 0.7f, high = 0.7f;
+            if (len >= 4) { low = report[2] / 255.0f; high = report[3] / 255.0f; }
+            else if (len >= 1) { low = high = report[len - 1] / 255.0f; }
+            fire(low, high, 300.0);
+        } else {
+            SHIMLog(@"SHIM IOHID SetReport: haptics helper unavailable (libShim_ForceFeedback not loaded?)");
+        }
+    }
+    SHIMLog(@"SHIM IOHID SetReport dev#%d type=%d id=%ld len=%ld payloadAny=%d (returns 0; helper fired best-effort)",
+            d ? d->index : -1, type, id, len, any);
+    if (ShimDebugLog() && report && len > 0) {
+        char hex[3 * 17];
+        long n = len < 16 ? len : 16;
+        for (long i = 0; i < n; i++) snprintf(hex + i * 3, 4, "%02x ", report[i]);
+        hex[n * 3 > 0 ? n * 3 - 1 : 0] = 0;
+        SHIMLog(@"SHIM IOHID SetReport payload[%ld of %ld]%s%s", n, len, hex, len > 16 ? " ..." : "");
+    }
+    return 0;
 }
 __attribute__((visibility("default")))
 int IOHIDDeviceGetReport(IOHIDDeviceRef ref, int type, long id, uint8_t *report, long *len) {

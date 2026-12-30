@@ -1301,6 +1301,18 @@ static void ShimPostMouse(NSEventType type, CGPoint p, NSWindow *w) {
     [gEventQueue addObject:e];
 }
 
+// Debug channel: "rumble [low] [high] [ms]" / "rumble stop" fires the native haptics
+// helper exported by libShim_ForceFeedback (resolved lazily via dlsym, so this dylib
+// stays independent of it). Debug only; product behaviour is unaffected.
+static void ShimRumbleDebugOp(NSString *raw) {
+    static void (*fn)(NSString *, NSString *);
+    if (!fn) fn = (void (*)(NSString *, NSString *))dlsym(RTLD_DEFAULT, "ShimHapticsDebugOp");
+    if (!fn) { SHIMLog(@"SHIM rumble: haptics bridge unavailable (libShim_ForceFeedback not loaded?)"); return; }
+    NSRange sp = [raw rangeOfString:@" "];
+    NSString *body = sp.location == NSNotFound ? @"" : [raw substringFromIndex:sp.location + 1];
+    fn(@"rumble", body);
+}
+
 static void ShimPollInputFile(void) {
     static CFAbsoluteTime last;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
@@ -1329,6 +1341,8 @@ static void ShimPollInputFile(void) {
                        [p[0] isEqualToString:@"pick"] || [p[0] isEqualToString:@"pickok"] ||
                        [p[0] isEqualToString:@"pickcancel"]) {
                 ShimSystemIntegrationOp(p[0], nil);
+            } else if ([p[0] isEqualToString:@"rumble"]) {
+                ShimRumbleDebugOp(raw);
             }
             continue;
         }
@@ -1495,6 +1509,10 @@ static void ShimPollInputFile(void) {
             NSRange sp = [raw rangeOfString:@" "];
             NSString *body = sp.location == NSNotFound ? @"" : [raw substringFromIndex:sp.location + 1];
             ShimDebugTextInputOp(p[0], body);
+        } else if ([p[0] isEqualToString:@"rumble"]) {
+            // Debug channel: rumble [low] [high] [ms] / rumble stop — native
+            // haptics bridge (libShim_ForceFeedback). Debug only.
+            ShimRumbleDebugOp(raw);
         }
     }
 }

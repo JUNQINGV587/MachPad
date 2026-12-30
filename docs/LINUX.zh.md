@@ -469,6 +469,53 @@ runModal 即返回 OK 与真实 URL。
 弹窗/选择器等待上限 120 秒，超时回退桩默认值。真机验证（剪贴板往返、弹窗
 呈现/结束与调用方返回值、选择器取消/选中）按构建记录在私有 proof 日志。
 
+
+## 12. 触觉桥接（ForceFeedback / HIDAPI 震动）
+
+macOS 应用通过两条路径触发的震动：ForceFeedback 框架（FF* C API，源自
+DirectInput）与 SDL 的 HIDAPI 震动（经 IOHIDDeviceSetReport 的输出报告）。
+两条路径在 iOS 上都不存在：ForceFeedback 框架没有对应物，IOHID 输出报告也
+无处可去（桩返回 -1，应用因此记录发送错误）。两个通用覆盖层把两条路径都
+桥接到 iOS 原生触觉：
+
+- **ForceFeedback.m**（`libShim_ForceFeedback`）—— 实现生成桩层过去只回
+  0/NULL 的全部十个 FF* 入口。设备/效果生命周期（FFCreateDevice →
+  FFDeviceCreateEffect → FFEffectSetParameters → FFEffectStart →
+  FFDeviceSendForceFeedbackCommand / FFDeviceReleaseEffect →
+  FFReleaseDevice）由有界句柄表维护（8 设备、16 效果，槽位复用、重放前
+  先停——不泄漏），FFEffectStart 触发共享触觉 helper。能力查询
+  （FFDeviceGetForceFeedbackCapabilities / _Property）返回显式失败，绝不
+  写入布局无法验证的调用方缓冲区；FFIsForceFeedback 返回 0，保持与桩
+  构建相同的引擎可见行为。签名出处：有公开原型注释的入口遵循
+  ForceFeedback.h API；其余按防御方式处理（参数不透明、不解引用无法验证
+  的调用方内存）——见文件头注释。
+- **IOKit.m** —— IOHIDDeviceSetReport（SDL HIDAPI 震动的落点）现在尽力
+  解析输出负载（电机字节；原始负载写日志），触发同一 helper 并返回 0，
+  震动路径得以完成而不是记录发送错误。IOHIDDeviceGetReport 保持 -1 桩：
+  能力探测继续回答「无报告」。
+
+共享 helper（`ShimHapticsFire`，由 `libShim_ForceFeedback` 导出）播放
+UIImpactFeedbackGenerator（按强度 light/medium/heavy；冲击事件是瞬时的，
+较长的「持续」请求在本路径退化为单次脉冲），并在运行时探测 CoreHaptics
+（dlopen + 类/方法存在性 + 带守卫的 `+supportsHaptics` 类调用）以记录
+可用性。本构建未接 CoreHaptics 的 pattern 播放：构建工具的 framework
+列表不在本次改动范围内，而且在 iPad 硬件（无 Taptic Engine）上
+CHHapticEngine 本来也会报告不支持触觉。带 Taptic Engine 的设备是真实
+pattern 播放的后续目标。
+
+**硬件限制（如实记录）：** iPad 没有 Taptic Engine——物理震动属设备能力
+限制，不是桥接失败。桥接通过日志验证（helper 被调用、走的路径、
+CoreHaptics 探测结果），而不是通过「感受到」的震动。
+
+调试通道（shim_input，仅调试用——产品行为不受影响）：
+`rumble [low] [high] [ms]` 触发一次震动（强度 0..1，默认 0.7/0.7/300ms）
+并记录所走路径；`rumble stop` 停止运行中的 pattern。FF/HID 桥接的每次
+调用与结果都经 SHIMLog 记录——默认关闭，在应用容器创建
+`Documents/shim_debug.txt` 开启（至多每秒复查一次），删除即关闭。
+
+边界：桥接是通用 macOS API 面——无应用名、无可执行偏移、无私有路径；
+句柄表有界；能力查询拒绝写入无法验证的缓冲区；真机验证（探测日志、
+重复触发稳定性、基线界面）按构建记录在私有 proof 日志。
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`

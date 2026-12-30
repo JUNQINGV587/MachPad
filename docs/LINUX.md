@@ -560,6 +560,65 @@ defaults. On-device verification (clipboard round-trip, alert present/dismiss
 with the caller's return, picker cancel/OK) is recorded per build in the
 private proof log.
 
+
+## 12. Haptics bridge
+
+macOS apps reach controller rumble through two paths: the ForceFeedback
+framework (the FF* C API, DirectInput-derived) and SDL's HIDAPI rumble
+(output reports via IOHIDDeviceSetReport). Neither exists on iOS: the
+ForceFeedback framework is not shipped, and IOHID output reports went
+nowhere (the stub returned -1, so apps logged send errors). Two generic
+override layers bridge both paths onto iOS native haptics:
+
+- **ForceFeedback.m** (`libShim_ForceFeedback`) — implements all ten FF*
+  entry points the generated stub layer used to answer 0/NULL for. The
+  device/effect lifecycle (FFCreateDevice → FFDeviceCreateEffect →
+  FFEffectSetParameters → FFEffectStart →
+  FFDeviceSendForceFeedbackCommand / FFDeviceReleaseEffect →
+  FFReleaseDevice) is kept in a bounded handle table (8 devices, 16
+  effects, slot reuse, stop-before-replay — no leaks), and FFEffectStart
+  fires the shared haptics helper. Capability queries
+  (FFDeviceGetForceFeedbackCapabilities / _Property) return an explicit
+  failure and never write into caller buffers whose layout is not
+  verifiable; FFIsForceFeedback returns 0, keeping the engine-visible
+  behaviour identical to the stub build. Signature provenance: the entry
+  points with published prototypes follow the ForceFeedback.h API; the
+  rest are handled defensively (opaque arguments, no dereference of
+  unverifiable caller memory) — see the file header.
+- **IOKit.m** — IOHIDDeviceSetReport (where SDL HIDAPI rumble lands) now
+  parses the output payload best-effort (motor bytes; the raw payload is
+  logged), fires the same helper and returns 0, so the rumble path
+  completes instead of logging send errors. IOHIDDeviceGetReport stays a
+  -1 stub: capability probes keep answering "no report".
+
+The shared helper (`ShimHapticsFire`, exported from `libShim_ForceFeedback`)
+plays a UIImpactFeedbackGenerator (light/medium/heavy by intensity;
+impact events are transient, so long "continuous" requests degrade to a
+single pulse) and probes CoreHaptics at runtime (dlopen + class/method
+presence + the guarded `+supportsHaptics` class call) to log
+availability. CoreHaptics pattern playback is not wired in this build:
+the build tool's framework list is out of scope for the change, and on
+iPad hardware (no Taptic Engine) CHHapticEngine would report no haptics
+support anyway. Devices with a Taptic Engine are the follow-up target for
+real pattern playback.
+
+**Hardware limit (recorded honestly):** iPads have no Taptic Engine —
+physical rumble is a device capability limit, not a bridge failure. The
+bridge is verified through logs (helper called, path taken, CoreHaptics
+probe result), not through felt vibration.
+
+Debug channel (shim_input, debug only — product behaviour is unaffected):
+`rumble [low] [high] [ms]` fires one rumble (intensities 0..1,
+defaults 0.7/0.7/300ms) and logs the path taken; `rumble stop` stops a
+running pattern. Every FF/HID bridge call and result is logged through
+SHIMLog — off by default, on by creating `Documents/shim_debug.txt` in
+the app container (re-checked at most once a second), deleted to silence.
+
+Boundaries: the bridges are generic macOS API surface — no app names, no
+executable offsets, no private paths; the handle tables are bounded; the
+capability queries refuse unverifiable buffer writes; on-device
+verification (probe logs, repeated-trigger stability, baseline UI) is
+recorded per build in the private proof log.
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`
