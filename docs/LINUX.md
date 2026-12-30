@@ -999,6 +999,26 @@ trees stay byte-identical, and no app-specific content leaks in.
 On-device verification (which lines appear, override labels present, summary
 consistent with the per-call lines) is recorded per build in the private proof
 log.
+
+## 20. Dynamic-library loading: dlopen path redirects
+
+The libc file-call redirects in `shim/overrides/libSystem.m` cover open/stat/access/...,
+but a game that `dlopen()`s a library by absolute path never passes through them: dyld
+resolves the path itself. Engines built for a virtualised file system hand `dlopen()` the same
+prefixed paths they use for data (the `SHIMPathRedirects` keys); without a hook the loader
+fails with "no such file" for every candidate path.
+
+The shim now interposes `dlopen` and `dlopen_preflight` (`__DATA,__interpose` table in
+`libSystem.m`). The interposed entry runs the path through the same `Redirect()` chain as the
+libc file calls — SHIMPathRedirects, app-parent redirect, case-insensitive matching — then
+hands the rewritten path to the real loader, resolved through the real libc so the shim never
+re-enters its own entry. NULL or empty paths pass through untouched; the rewritten path lives
+in a thread-local buffer so concurrent loads on different threads do not collide. Paths the
+redirects do not recognise are passed through unchanged, so system-library loads are unaffected.
+
+Static guards live in `tools-linux/tests/test_system_integrations.py`: the interpose table
+exists in both override trees, the trees stay byte-identical, and the real-loader resolution
+never calls the shim's own interposed symbol.
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`

@@ -828,6 +828,23 @@ shim 通过日志行向应用上报设备能力与内存，这些日志必须说
 
 真机验证（哪些行出现、覆盖标注在位、汇总与逐调用行一致）按构建记录在私有
 proof 日志。
+
+## 20. 动态库加载：dlopen 路径重定向
+
+shim/overrides/libSystem.m 里的 libc 文件调用重定向覆盖 open/stat/access/...，
+但游戏用绝对路径 dlopen() 一个库时根本不经过它们：dyld 自己解析路径。为虚拟化
+文件系统构建的引擎交给 dlopen() 的正是它们用于数据的那套前缀路径（SHIMPathRedirects
+的键）；没有钩子时加载器对每个候选路径都报 "no such file"。
+
+shim 现在 interpose 了 dlopen 与 dlopen_preflight（libSystem.m 里的 __DATA,__interpose
+表）。被拦截的入口把路径先过与 libc 文件调用相同的 Redirect() 链——SHIMPathRedirects、
+app 父目录重定向、大小写不敏感匹配——再把改写后的路径交给真实加载器；真实加载器
+通过真实 libc 解析，shim 永不重入自己的入口。NULL 或空路径原样通过；改写后的路径
+放在线程局部缓冲区里，不同线程上的并发加载互不冲突。重定向不认识的路径原样传递，
+系统库加载不受影响。
+
+静态守卫在 tools-linux/tests/test_system_integrations.py：interpose 表在两个覆盖树
+都存在、两树保持字节一致、真实加载器解析永不调用 shim 自己的被拦截符号。
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`

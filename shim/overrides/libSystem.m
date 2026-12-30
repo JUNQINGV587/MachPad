@@ -708,6 +708,23 @@ static const char *Redirect(const char *path, char *buf, size_t size) {
     ShimUEProjectCapture(f);
     return ShimUProjectPath(buf, size) ? buf : f;
 }
+
+static void *ShimDlopen(const char *path, int flags);
+static int ShimDlopenPreflight(const char *path);
+
+// MARK: Dynamic-library loading (dlopen / dlopen_preflight interpose).
+// The libc file-call redirects above cover open/stat/access/..., but a game that dlopen()s a
+// library by absolute path never passes through them: dyld resolves the path itself. Engines
+// that were built for a virtualised file system hand dlopen() the same prefixed paths they use
+// for data (see SHIMPathRedirects). The interposed entries below run the path through the same
+// Redirect() chain as the libc file calls, then hand the rewritten path to the real loader;
+// any path the redirects do not recognise passes through untouched.
+struct shim_interpose { const void *replacement; const void *replacee; };
+__attribute__((used, section("__DATA,__interpose"))) static const struct shim_interpose gShimDlInterpose[] = {
+    {(const void *)ShimDlopen, (const void *)dlopen},
+    {(const void *)ShimDlopenPreflight, (const void *)dlopen_preflight},
+};
+
 // Info.plist SHIMAppParentRedirect = "Documents/<game>": games that keep data next to their .app
 // (Cyberpunk: archive/, engine/, r6/) see the iOS install folder there, which is read-only and
 // changes per install. Paths in the app's parent folder (other than the app) go to <home>/<value>.
@@ -994,6 +1011,34 @@ EXPORT int rename(const char *a, const char *b) {
     REAL(int, "rename", const char *, const char *);
     char b1[PATH_MAX], b2[PATH_MAX]; return real(Redirect(a, b1, sizeof b1), Redirect(b, b2, sizeof b2));
 }
+
+// MARK: dlopen / dlopen_preflight interpose implementations (see the table above).
+// The real loader is resolved through the real libc, so the shim never re-enters its own
+// interposed entry. A NULL or empty path passes through untouched; the redirected path is
+// rebuilt in a thread-local buffer so concurrent loads on different threads do not collide.
+static void *ShimRealDlopen(const char *path, int flags) {
+    static void *(*real)(const char *, int);
+    if (!real) real = (void *(*)(const char *, int))RealLibc("dlopen");
+    return real ? real(path, flags) : NULL;
+}
+static int ShimRealDlopenPreflight(const char *path) {
+    static int (*real)(const char *);
+    if (!real) real = (int (*)(const char *))RealLibc("dlopen_preflight");
+    return real ? real(path) : 0;
+}
+static void *ShimDlopen(const char *path, int flags) {
+    if (!path || !*path) return ShimRealDlopen(path, flags);
+    static _Thread_local char buf[PATH_MAX];
+    const char *p = Redirect(path, buf, sizeof buf);
+    return ShimRealDlopen(p, flags);
+}
+static int ShimDlopenPreflight(const char *path) {
+    if (!path || !*path) return ShimRealDlopenPreflight(path);
+    static _Thread_local char buf[PATH_MAX];
+    const char *p = Redirect(path, buf, sizeof buf);
+    return ShimRealDlopenPreflight(p);
+}
+
 EXPORT char *shim_realpath(const char *path, char *out) __asm__("_realpath$DARWIN_EXTSN");
 char *shim_realpath(const char *path, char *out) {
     REAL(char *, "realpath$DARWIN_EXTSN", const char *, char *); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf), out);

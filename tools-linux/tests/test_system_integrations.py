@@ -205,5 +205,48 @@ class TestDocs(unittest.TestCase):
             self.assertIn(term, text[start:ref], "LINUX.zh.md section 11 missing %r" % term)
 
 
+
+class TestDlopenRedirect(unittest.TestCase):
+    LIBSYS = "libSystem.m"
+
+    def test_interpose_table_present_both_dirs(self):
+        for label, d in DIRS.items():
+            p = os.path.join(d, self.LIBSYS)
+            self.assertTrue(os.path.isfile(p), "%s missing %s" % (label, self.LIBSYS))
+            text = open(p, encoding="utf-8").read()
+            self.assertIn("__DATA,__interpose", text,
+                          "%s: no interpose table" % label)
+            self.assertIn("ShimDlopen", text, "%s: no ShimDlopen" % label)
+            self.assertIn("ShimDlopenPreflight", text, "%s: no ShimDlopenPreflight" % label)
+
+    def test_dirs_byte_identical(self):
+        a = read(os.path.join(DIRS["shim"], self.LIBSYS))
+        b = read(os.path.join(DIRS["tools-linux"], self.LIBSYS))
+        self.assertEqual(a, b, "%s differs between shim/overrides and "
+                         "tools-linux/shim/overrides" % self.LIBSYS)
+
+    def test_real_loader_not_shim_entry(self):
+        text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
+        # the real loader must be resolved through the real libc, never through
+        # the shim's own interposed symbol
+        self.assertIn("RealLibc(\"dlopen\")", text,
+                      "real dlopen not resolved via RealLibc")
+        self.assertIn("RealLibc(\"dlopen_preflight\")", text,
+                      "real dlopen_preflight not resolved via RealLibc")
+        self.assertNotIn("dlsym(RTLD_NEXT", text,
+                         "interpose must not resolve via RTLD_NEXT (re-enters shim)")
+
+    def test_thread_local_buffer(self):
+        text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
+        self.assertIn("_Thread_local", text, "redirected path buffer must be thread-local")
+
+    def test_no_app_specific_content(self):
+        text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
+        block = text[text.index("MARK: Dynamic-library loading"):]
+        block = block[:block.index("MARK: Path redirects") + 100] if "MARK: Path redirects" in block else block
+        self.assertNotRegex(block, PRIVATE_PATH, "dlopen section carries a private path")
+        self.assertNotRegex(block, CRED, "dlopen section carries a credential")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
