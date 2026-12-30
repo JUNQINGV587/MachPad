@@ -258,13 +258,27 @@ int ShimGS_CloudPut(const char *key, const void *data, size_t len)
         @try {
             NSUbiquitousKeyValueStore *kvs = [NSUbiquitousKeyValueStore defaultStore];
             [kvs setObject:payload forKey:k];
-            return 1;
+            // Some SDK generations expose synchronize as -[BOOL] instead of -[void];
+            // call it through the runtime so either signature works.
+            SEL sync = NSSelectorFromString(@"synchronize");
+            if ([kvs respondsToSelector:sync]) [kvs performSelector:sync];
+            // Read-back check: without the iCloud entitlement the store may accept
+            // setObject yet never persist the value (read back nil), which would
+            // silently drop the save. When the value does not come back, write a
+            // Documents/cloudsave fallback copy and record the reason once.
+            id back = [kvs objectForKey:k];
+            if ([back isKindOfClass:[NSData class]] && [(NSData *)back length] == payload.length) {
+                // KVS roundtrip confirmed - the value is readable back as written.
+                return 1;
+            }
+            ShimGSNoteReason(@"cloud: KVS put not readable back; wrote Documents fallback");
+            g_cloudState = 2;
         } @catch (NSException *e) {
             ShimGSNoteReason([NSString stringWithFormat:@"cloud: KVS put failed (%@); falling back to Documents", e.name]);
             g_cloudState = 2;
         }
     }
-    return [[NSData data] writeToFile:ShimGCDocPath(k) options:NSDataWritingAtomic error:nil] ? 1 : 0;
+    return [payload writeToFile:ShimGCDocPath(k) options:NSDataWritingAtomic error:nil] ? 1 : 0;
 }
 
 int ShimGS_CloudGet(const char *key, void *buf, size_t cap, size_t *outLen)

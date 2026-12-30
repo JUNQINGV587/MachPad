@@ -104,6 +104,44 @@ class GameServicesBridgeTest(unittest.TestCase):
         self.assertIn("NSUbiquitousKeyValueStore", src)
         self.assertIn("Documents/cloudsave", src)
 
+    def test_cloudput_readback_and_fallback(self):
+        # A KVS put without the iCloud entitlement can accept setObject yet never
+        # persist: the value must be read back after a synchronize, and a nil read
+        # back must write the Documents/cloudsave fallback copy instead of
+        # silently reporting success. (Card 14e: cloudput returned 1 while
+        # cloudget saw 0 bytes.)
+        src = read(os.path.join(DIRS["shim"], BRIDGE))
+        put = src.split("int ShimGS_CloudPut")[1].split("int ShimGS_CloudGet")[0]
+        self.assertIn("synchronize", put,
+                      "CloudPut must synchronize the store after setObject")
+        self.assertIn("objectForKey:k", put,
+                      "CloudPut must read the value back from KVS")
+        self.assertIn("cloud: KVS put not readable back; wrote Documents fallback", put,
+                      "CloudPut must record the fallback reason once")
+        # Read-back miss must fall through to the Documents write, not return 1.
+        self.assertRegex(put, r"g_cloudState = 2;",
+                         "read-back miss must switch backend to Documents")
+        # The get/size/exists paths already fall back to Documents when KVS has
+        # no value; del clears both sides. Verify the consistency once more.
+        for fn in ("ShimGS_CloudGet", "ShimGS_CloudSize", "ShimGS_CloudExists"):
+            body = src.split(fn)[1].split("\nint ")[0].split("\nlong long ")[0]
+            self.assertIn("objectForKey:k", body, f"{fn} must probe KVS first")
+        getbody = src.split("int ShimGS_CloudGet")[1].split("int ShimGS_CloudSize")[0]
+        self.assertIn("ShimGCDocPath(k)", getbody,
+                      "CloudGet must fall back to Documents when KVS has no value")
+        delbody = src.split("int ShimGS_CloudDel")[1].split("int ShimGS_CloudExists")[0]
+        self.assertIn("removeObjectForKey:k", delbody,
+                      "CloudDel must clear KVS")
+        # The fallback write must persist the payload, not an empty NSData
+        # (card 14e: the original code wrote [NSData data] which produced a
+        # 0-byte file, so cloudget read back 0 bytes even after the fallback).
+        self.assertIn("[payload writeToFile:", put,
+                      "CloudPut fallback must write payload, not empty NSData")
+        self.assertNotRegex(put, r"\[\[NSData data\] writeToFile:",
+                            "CloudPut fallback must not write empty NSData")
+        self.assertIn("ShimGCDocPath(k)", delbody,
+                      "CloudDel must clear the Documents copy too")
+
     def test_debug_commands_routed_in_appkit(self):
         for d in DIRS.values():
             src = read(os.path.join(d, APPKIT))
