@@ -50,6 +50,19 @@ MARKERS = [
     "ShimTextBridgeAttach",                   # first-responder / client hook
     "ShimTextBridgeDetach",
     "SHIM text bridge",                       # log prefix
+    # Card 09c: keyboard re-raise + injection-target discrimination +
+    # debug text injection.
+    "imp == (IMP)ShimMissing",                # stub-IMP guard: stubs never clients
+    "ShimTextBridgeKeyboardRetry",            # keyboard retry path
+    "UIApplicationDidBecomeActiveNotification",  # app-active retry trigger
+    "UIWindowDidBecomeKeyNotification",       # window-key retry trigger
+    "via=%@",                                 # attach source is logged
+    "ShimTextInputViewEnsure",                # lazy input-view creation
+    'isEqualToString:@"text"',                # debug: text <utf8>
+    'isEqualToString:@"mark"',                # debug: mark <text>
+    'isEqualToString:@"unmark"',              # debug: unmark (commit)
+    'isEqualToString:@"del"',                 # debug: del (deleteBackward)
+    'isEqualToString:@"kb"',                  # debug: kb (focus retrigger)
 ]
 
 CRED = re.compile(r"(?i)(api[_-]?key|secret|password|token)\s*[:=]\s*['\"][^'\"]{8,}")
@@ -105,6 +118,19 @@ class TestBridgeContent(unittest.TestCase):
             section = body[start:end]
             self.assertIsNone(OFFSET.search(section),
                               "bridge section contains a hardcoded image offset")
+
+    # Engine-prefixed class names (ALLCAPS/Prefix_Something) would mean the
+    # bridge names a particular app's classes; the bridge must stay generic.
+    APP_CLASS = re.compile(r"\b[A-Z]{2,}_[A-Za-z][a-z][A-Za-z0-9_]*\b")  # mixed case after the underscore: class-like, not an ALL-CAPS macro
+
+    def test_bridge_names_no_app_classes(self):
+        for d in DIRS.values():
+            body = read(os.path.join(d, APPKIT)).decode("utf-8")
+            start = body.index(BRIDGE_BEGIN)
+            end = body.index(BRIDGE_END, start)
+            section = body[start:end]
+            self.assertIsNone(self.APP_CLASS.search(section),
+                              "bridge section names an app-prefixed class")
 
     def test_no_host_paths_or_credentials(self):
         for d in DIRS.values():

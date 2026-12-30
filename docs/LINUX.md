@@ -422,13 +422,26 @@ naming any app or engine:
   platform text client (an AppKit view implementing
   `insertText:replacementRange:` — e.g. SDL's cocoa field editor), adds it
   to the window and calls `makeFirstResponder:`. The shim's fake
-  `NSWindow`/`NSView` detect that contract with a direct class lookup (so
-  the missing-selector stubs never match it) and hand the client to the
-  bridge; removing the client from its superview tears it down again.
+  `NSWindow`/`NSView` detect that contract with a class lookup plus an
+  implementation check (the missing-selector stubs install the same selector
+  on demand, so the resolved method's implementation must not be the stub's)
+  and hand the client to the bridge; the authoritative target is the client
+  the window's `makeFirstResponder:` focuses — a stray `addSubview:` client
+  never overwrites the focused field editor — and removing the client from
+  its superview tears it down again.
 - **Input surface** — the bridge activates a real `UITextInput` view (a
   2 pt strip at the screen bottom whose `hitTest` passes touches through to
   the app). Becoming first responder raises the system keyboard, including CJK
   IME composition; a small label previews the marked text until it commits.
+  The engine attaches its client during startup, before the app is active —
+  when UIKit does not present the keyboard — so the bridge retries on
+  app-active / window-key notifications and delayed attempts, and re-raises
+  the keyboard whenever the engine (re)focuses the client.
+- **Debug channel** — the scripted-input file accepts `text <utf8>` (commit
+  text through the bridge's real path), `mark <text>` / `unmark` (stage and
+  commit IME composition), `del` (delete one character) and `kb` (re-trigger
+  the keyboard), so CJK text can be verified without an IME; these commands
+  live only in the debug channel and change no product behaviour.
 - **Text delivery** — committed text (`insertText:`), including multi-byte
   IME output, is forwarded to the engine client's
   `insertText:replacementRange:` exactly as the platform text system would;

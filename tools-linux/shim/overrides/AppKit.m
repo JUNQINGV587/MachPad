@@ -46,7 +46,7 @@ static UIWindow *gWindow;
 
 // Native text input bridge (implementation in the bridge section below).
 static id gShimTextClient;  // engine-side text client: insertText:replacementRange:
-static void ShimTextBridgeAttach(id client);
+static void ShimTextBridgeAttach(id client, NSString *via);
 static void ShimTextBridgeDetach(void);
 static BOOL ShimIsTextClient(id v);
 
@@ -348,7 +348,7 @@ SHIM_RESOLVE
     CGFloat s = ShimDisplayScale();
     v.hostView.frame = CGRectMake(v.frame.origin.x / s, v.frame.origin.y / s, v.frame.size.width / s, v.frame.size.height / s);
     [_hostView addSubview:v.hostView];
-    if (ShimIsTextClient(v)) ShimTextBridgeAttach(v);  // engine added its text-input client
+    if (ShimIsTextClient(v)) ShimTextBridgeAttach(v, @"addSubview");  // engine added its text-input client
 }
 - (void)removeFromSuperview {
     if (self == gShimTextClient) ShimTextBridgeDetach();  // engine removed its text-input client
@@ -1080,7 +1080,10 @@ SHIM_RESOLVE
 - (void)makeKeyWindow { [self makeKeyAndOrderFront:nil]; }
 - (BOOL)makeFirstResponder:(id)r {
     _shimFirstResponder = r;
-    if (ShimIsTextClient(r)) ShimTextBridgeAttach(r);       // engine wants text input
+    // Authoritative focus signal: when the engine (re)focuses a text client —
+    // even the one it already has — re-raise the keyboard, because the
+    // startup attach may have been dropped while the app was not yet active.
+    if (ShimIsTextClient(r)) ShimTextBridgeAttach(r, @"makeFirstResponder");
     else if (gShimTextClient) ShimTextBridgeDetach();       // focus left the text client
     return YES;
 }
@@ -1231,6 +1234,10 @@ static NSEvent *ShimTakeEvent(uint64_t mask, BOOL dequeue) {
     return nil;
 }
 
+// The text bridge lives further down this file; the debug channel below
+// routes text operations to it through this entry point.
+static void ShimDebugTextInputOp(NSString *op, NSString *body);
+
 // MARK: Scripted input (debug channel)
 // We push a file into the app container at Documents/shim_input.txt with lines
 //   click <fx> <fy>     (fractions of the window, origin top-left)
@@ -1265,8 +1272,16 @@ static void ShimPollInputFile(void) {
     CGSize sz = w.frame.size;
     CGFloat scale = ShimDisplayScale();  // events are in window pixels, the frame is in points
     for (NSString *raw in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        if (raw.length == 0) continue;
         NSArray<NSString *> *p = [raw componentsSeparatedByString:@" "];
-        if (p.count < 2) continue;
+        if (p.count < 2) {
+            // Single-word debug commands (no arguments), debug channel only.
+            if ([p[0] isEqualToString:@"del"] || [p[0] isEqualToString:@"kb"] || [p[0] isEqualToString:@"unmark"]) {
+                SHIMLog(@"SHIM text bridge debug %@ (focus retrigger)", p[0]);
+                ShimDebugTextInputOp(p[0], nil);
+            }
+            continue;
+        }
         if ([p[0] isEqualToString:@"click"] && p.count >= 3) {
             CGPoint pt = CGPointMake(p[1].doubleValue * sz.width * scale, (1.0 - p[2].doubleValue) * sz.height * scale);
             ShimPostMouse(NSEventTypeMouseMoved, pt, w);
@@ -1415,6 +1430,15 @@ static void ShimPollInputFile(void) {
                 [gEventQueue addObject:e];
             }
             SHIMLog(@"SHIM key %d", code);
+        } else if ([p[0] isEqualToString:@"text"] || [p[0] isEqualToString:@"mark"]) {
+            // Debug text injection (debug channel only): push the rest of the
+            // line through the bridge's real commit path into the attached text
+            // client, so automated runs can verify CJK text without an IME.
+            // "mark" stages composition; "unmark" commits it like a final IME
+            // commit. No product behaviour changes: this is the debug channel.
+            NSRange sp = [raw rangeOfString:@" "];
+            NSString *body = sp.location == NSNotFound ? @"" : [raw substringFromIndex:sp.location + 1];
+            ShimDebugTextInputOp(p[0], body);
         }
     }
 }
@@ -2038,28 +2062,141 @@ static ShimTextInputView *gShimTextInputView;
 static BOOL ShimIsTextClient(id v) {
     if (!v || [v isKindOfClass:UIView.class]) return NO;
     // A real text client implements the platform text-input contract on its
-    // own class chain. The shim's fake classes only gain such selectors
-    // through the missing-selector stubs once actually dispatched, so a
-    // direct lookup on the concrete class identifies engine-side clients
-    // (e.g. SDL's field editor) without matching every shim view.
-    return class_getInstanceMethod(object_getClass(v), @selector(insertText:replacementRange:)) != NULL;
+    // own class chain. The shim's missing-selector stubs also install such
+    // selectors on demand, so a bare lookup cannot tell them apart: inspect
+    // the resolved method's implementation. A method whose IMP is the
+    // missing stub was never implemented by the class itself (the engine
+    // dispatched the selector once and the shim answered with a stub) and
+    // must not become the injection target; only a native implementation
+    // identifies an engine-side client (e.g. a field editor).
+    Method m = class_getInstanceMethod(object_getClass(v), @selector(insertText:replacementRange:));
+    if (!m) return NO;
+    IMP imp = method_getImplementation(m);
+    if (imp == (IMP)ShimMissing || imp == (IMP)ShimMissingInit) return NO;
+    return YES;
 }
 
-static void ShimTextBridgeAttach(id client) {
-    if (!client || client == gShimTextClient) return;
-    gShimTextClient = client;
-    SHIMLog(@"SHIM text bridge attach client=%@", NSStringFromClass([client class]));
+// The UIKit text input view lives on the root view controller's view; create
+// it on first use (the engine may attach its client before the view hierarchy
+// is fully up, and the debug channel may ask for it at any time).
+static ShimTextInputView *ShimTextInputViewEnsure(void) {
+    if (!gRootVC.view) return nil;
+    if (!gShimTextInputView) {
+        CGRect b = gRootVC.view.bounds;
+        gShimTextInputView = [[ShimTextInputView alloc] initWithFrame:CGRectMake(0, MAX(0, b.size.height - 2), b.size.width, 2)];
+        gShimTextInputView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+        [gRootVC.view addSubview:gShimTextInputView];
+    }
+    return gShimTextInputView;
+}
+
+// Debug-channel text operations (scripted input file): del / kb / unmark /
+// mark / text. Runs on the main queue; debug channel only, no product
+// behaviour changes.
+static void ShimDebugTextInputOp(NSString *op, NSString *body) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!gRootVC.view) return;
-        if (!gShimTextInputView) {
-            CGRect b = gRootVC.view.bounds;
-            gShimTextInputView = [[ShimTextInputView alloc] initWithFrame:CGRectMake(0, MAX(0, b.size.height - 2), b.size.width, 2)];
-            gShimTextInputView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
-            [gRootVC.view addSubview:gShimTextInputView];
+        ShimTextInputView *v = ShimTextInputViewEnsure();
+        if (!v) { SHIMLog(@"SHIM text bridge debug %@: no input view", op); return; }
+        if ([op isEqualToString:@"del"]) {
+            [v deleteBackward];  // ledger delete + key 51 re-injection
+            SHIMLog(@"SHIM text bridge debug del fired");
+        } else if ([op isEqualToString:@"kb"]) {
+            BOOL was = v.isFirstResponder;
+            [v becomeFirstResponder];
+            SHIMLog(@"SHIM text bridge kb firstResponder=%d (was=%d) state=%ld", v.isFirstResponder, was, (long)UIApplication.sharedApplication.applicationState);
+        } else if ([op isEqualToString:@"unmark"]) {
+            NSString *m = v.marked;
+            if (m.length) [v insertText:m];  // IME-style final commit
+            else [v unmarkText];
+            SHIMLog(@"SHIM text bridge debug unmark (committed %lu chars)", (unsigned long)m.length);
+        } else if ([op isEqualToString:@"mark"]) {
+            [v setMarkedText:body selectedRange:NSMakeRange((NSInteger)body.length, 0)];
+            SHIMLog(@"SHIM text bridge debug mark len=%lu", (unsigned long)body.length);
+        } else {
+            [v insertText:body];
+            SHIMLog(@"SHIM text bridge debug text committed len=%lu", (unsigned long)body.length);
         }
-        [gShimTextInputView resetLedger];
-        [gShimTextInputView becomeFirstResponder];  // the system keyboard (incl. CJK IME) appears
     });
+}
+
+// Raise the keyboard for the attached client. The engine attaches its client
+// during startup, before the app is active, and UIKit only presents the
+// keyboard for a first responder in the key window of an active app — a single
+// becomeFirstResponder at attach time can therefore silently fail. Retry on
+// the app-active / window-key notifications and a few delayed attempts, and
+// re-raise whenever the engine (re)focuses the client.
+static void ShimTextBridgeKeyboardRetry(NSString *via) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gShimTextClient || !gShimTextInputView) return;
+        if (gShimTextInputView.isFirstResponder) return;
+        [gShimTextInputView becomeFirstResponder];
+        SHIMLog(@"SHIM text bridge keyboard retry via=%@ firstResponder=%d state=%ld", via, gShimTextInputView.isFirstResponder, (long)UIApplication.sharedApplication.applicationState);
+    });
+}
+
+@interface ShimKeyboardRetryObserver : NSObject
+@end
+@implementation ShimKeyboardRetryObserver
+- (void)shimAppActive:(NSNotification *)n { ShimTextBridgeKeyboardRetry(@"appActive"); }
+- (void)shimWindowKey:(NSNotification *)n { ShimTextBridgeKeyboardRetry(@"windowKey"); }
+@end
+
+static void ShimTextBridgeRegisterKeyboardRetry(void) {
+    static dispatch_once_t once;
+    static ShimKeyboardRetryObserver *obs;
+    dispatch_once(&once, ^{
+        obs = [ShimKeyboardRetryObserver new];
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:obs selector:@selector(shimAppActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
+        [nc addObserver:obs selector:@selector(shimWindowKey:) name:UIWindowDidBecomeKeyNotification object:nil];
+        SHIMLog(@"SHIM text bridge keyboard retry observers registered");
+    });
+}
+
+// Attach a text client. via distinguishes the signal: "makeFirstResponder" is
+// authoritative (the engine focused this client for text input — always take
+// it, and even for the same client re-raise the keyboard); "addSubview" only
+// sets the target when none is attached yet, so a later stray client cannot
+// overwrite the focused field editor.
+static void ShimTextBridgeAttach(id client, NSString *via) {
+    if (!client) return;
+    BOOL authoritative = [via isEqualToString:@"makeFirstResponder"];
+    if (client == gShimTextClient) {
+        if (!authoritative) {
+            SHIMLog(@"SHIM text bridge keep client=%@ via=%@ (already attached)", NSStringFromClass([client class]), via);
+            return;
+        }
+        SHIMLog(@"SHIM text bridge refocus client=%@ via=%@", NSStringFromClass([client class]), via);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!gShimTextInputView) return;
+            BOOL was = gShimTextInputView.isFirstResponder;
+            [gShimTextInputView becomeFirstResponder];
+            SHIMLog(@"SHIM text bridge refocus firstResponder=%d (was=%d) state=%ld", gShimTextInputView.isFirstResponder, was, (long)UIApplication.sharedApplication.applicationState);
+        });
+        return;
+    }
+    if (gShimTextClient && !authoritative) {
+        SHIMLog(@"SHIM text bridge candidate ignored client=%@ via=%@ (keeping %@)", NSStringFromClass([client class]), via, NSStringFromClass([gShimTextClient class]));
+        return;
+    }
+    gShimTextClient = client;
+    SHIMLog(@"SHIM text bridge attach client=%@ via=%@", NSStringFromClass([client class]), via);
+    ShimTextBridgeRegisterKeyboardRetry();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ShimTextInputView *v = ShimTextInputViewEnsure();
+        if (!v) return;
+        [v resetLedger];
+        BOOL was = v.isFirstResponder;
+        [v becomeFirstResponder];  // the system keyboard (incl. CJK IME) appears
+        SHIMLog(@"SHIM text bridge attach keyboard firstResponder=%d (was=%d) state=%ld", v.isFirstResponder, was, (long)UIApplication.sharedApplication.applicationState);
+    });
+    double delays[3] = {1.0, 2.5, 5.0};
+    for (int i = 0; i < 3; i++) {
+        NSString *via2 = [NSString stringWithFormat:@"delayed%.0fs", delays[i]];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            ShimTextBridgeKeyboardRetry(via2);
+        });
+    }
 }
 
 static void ShimTextBridgeDetach(void) {
