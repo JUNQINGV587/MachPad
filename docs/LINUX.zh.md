@@ -382,6 +382,7 @@ macOS 的文本输入经由平台文本系统到达应用：文本框成为第�
   时再次唤起。轮询不注册 `NSNotificationCenter` 观察者：经 shim 的
   `addObserver:` 钩子转发的注册在冷启动期会与 CoreFoundation 通知中心惰性
   初始化竞态崩溃，故钩子对每次转发注册加同一把锁串行化、丢弃异常输入，
+  shim 自身的通知 post 也共用该锁（post 与注册竞态撕裂同一惰性状态），
   桥接改用轮询。
 - **调试通道** —— 脚本输入文件接受 `text <utf8>`（经桥接真实提交路径送文本）、
   `mark <text>` / `unmark`（暂存并提交 IME 组合）、`del`（删一个字符）、`kb`

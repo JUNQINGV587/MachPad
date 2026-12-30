@@ -441,7 +441,9 @@ naming any app or engine:
   made through the shim's `addObserver:` hook race with CoreFoundation's
   lazy notification-center initialization at cold start, so the hook
   serializes every forwarded registration on one lock, drops malformed
-  input, and the bridge polls instead of observing.
+  input, the shim's own notification posts share that lock (a post racing
+  a registration tears the same lazy state), and the bridge polls instead
+  of observing.
 - **Debug channel** — the scripted-input file accepts `text <utf8>` (commit
   text through the bridge's real path), `mark <text>` / `unmark` (stage and
   commit IME composition), `del` (delete one character) and `kb` (re-trigger
