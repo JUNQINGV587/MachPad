@@ -266,7 +266,7 @@ python3 tools-linux/device_verify.py run \
 | `transport.ssh` | `host`、`user`、`port`、`identity_file`/`password_file`、`extra_options`、`remote_scratch` |
 | `pymobiledevice3` | 命令前缀，默认 `["pymobiledevice3"]` |
 | `launch` | `argv_template`（默认 `["developer","dvt","launch","--stream","{bundle_id}"]`）与 `timeout_s` |
-| `self_check` | 版本/设备/已装应用/崩溃列表探测命令的覆盖项 |
+| `self_check` | 版本/设备/已装应用/崩溃列表探测命令的覆盖项（版本探测默认 `pymobiledevice3 version`） |
 | `timeouts` | `initial_s`（启动等待，默认 120）、`total_s`（硬停，默认 900）、`per_command_s`（默认 120）、`poll_s`（默认 2） |
 | `input_hook` | `path`（容器内相对路径）、`actions`、`clear_first` |
 | `steps` | 有序的检查步骤列表（见下） |

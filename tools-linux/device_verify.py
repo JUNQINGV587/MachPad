@@ -266,9 +266,36 @@ class SshTransport:
             argv += ["-P", str(self.port)]
         if self.identity_file:
             argv += ["-i", self.identity_file]
-        argv += [o for o in self.extra_options if o.startswith("-o")]
+        argv += self._scp_extra_options()
         argv += [src, dst]
         return argv
+
+    def _scp_extra_options(self):
+        """Keep the ``-o`` family of ssh options for scp, with values intact.
+
+        ``extra_options`` may carry ``-o <key=value>`` as two tokens or the
+        attached ``-o<key=value>`` form.  scp needs the value token too, so a
+        bare ``o.startswith("-o")`` filter would drop the values and emit
+        ``scp -o -o ...``, which scp rejects with ``no argument after keyword
+        "-o"``.  Pair a bare ``-o`` with the token that follows it, pass the
+        attached form through unchanged, and omit other (ssh-only or
+        scp-unsafe) options exactly as before.
+        """
+        opts = self.extra_options
+        out = []
+        i = 0
+        while i < len(opts):
+            o = opts[i]
+            if o == "-o" and i + 1 < len(opts):
+                out.append("-o")
+                out.append(opts[i + 1])
+                i += 2
+            elif o.startswith("-o") and len(o) > 2:
+                out.append(o)          # attached form, e.g. -oConnectTimeout=8
+                i += 1
+            else:
+                i += 1                 # lone trailing -o, or scp-unsafe option
+        return out
 
     def describe(self):
         parts = [f"ssh transport, target={self.target}"]
@@ -844,7 +871,7 @@ class Verifier:
         chk = self.sc.get("self_check", {})
         # 1. pymobiledevice3 available
         try:
-            r = self.run_cmd(chk.get("version_argv", ["--version"]),
+            r = self.run_cmd(chk.get("version_argv", ["version"]),
                          what="self-check pymobiledevice3 availability")
         except (TransportMissing, TransportTimeout, StepFailure) as e:
             raise SelfCheckError(

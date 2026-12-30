@@ -10,7 +10,7 @@
     "timeout_s": 60
   },
   "self_check": {
-    "version_argv": ["--version"],
+    "version_argv": ["version"],
     "device_argv": ["usbmux", "list"],
     "installed_apps_argv": ["apps", "list"],
     "crash_list_argv": ["crash", "ls"]

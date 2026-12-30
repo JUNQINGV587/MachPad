@@ -168,7 +168,7 @@ def make_transport(bundle="com.example.app", crash_lines="OLD.crash\n",
     pid_calls: callable(call_index, args) => ExecResult, overrides pid
     """
     t = FakeTransport()
-    t.respond(lambda a: a == ["--version"], handler_ok("pmd3-fake 9.9"))
+    t.respond(lambda a: a == ["version"], handler_ok("pmd3-fake 9.9"))
     t.respond(lambda a: a[:2] == ["usbmux", "list"], handler_ok("Device 1"))
     t.respond(
         lambda a: a[:2] == ["apps", "list"],
@@ -677,7 +677,7 @@ class DeviceVerifyTest(unittest.TestCase):
                 raise dv.TransportMissing("device vanished during cleanup")
 
         t = BrokenPushTransport()
-        t.respond(lambda a: a == ["--version"], handler_ok("9.9"))
+        t.respond(lambda a: a == ["version"], handler_ok("9.9"))
         t.respond(lambda a: a[:2] == ["usbmux", "list"], handler_ok("Device"))
         t.respond(lambda a: a[:2] == ["apps", "list"],
                   handler_ok("com.example.app\n"))
@@ -721,6 +721,50 @@ class DeviceVerifyTest(unittest.TestCase):
         # the remote command must round-trip exactly through the shell quoting
         remote = argv[-1]
         self.assertEqual(shlex.split(remote), nasty + ["apps", "list", "a b c"])
+
+    def test_scp_argv_keeps_o_option_pairs(self):
+        # regression: scp must keep "-o <value>" pairs (and the attached
+        # "-oValue" form).  A bare startswith("-o") filter dropped the value
+        # tokens and produced scp "-o -o ...", which scp rejects with
+        # "no argument after keyword \"-o\"".
+        keyfile = os.path.join(self.tmp.name, "id_test")
+        with open(keyfile, "w", encoding="utf-8") as f:
+            f.write("-----FAKE KEY-----\n")
+
+        t = dv.SshTransport(
+            {"host": "dev-host.example", "user": "tester", "port": 2222,
+             "identity_file": keyfile,
+             "extra_options": ["-o", "StrictHostKeyChecking=no",
+                               "-o", "ConnectTimeout=8",
+                               "-oUserKnownHostsFile=/dev/null",
+                               "-C"]},
+            ["pmd3"])
+        argv = t.scp_argv("/tmp/local.txt",
+                          "tester@dev-host.example:/tmp/remote.txt")
+        self.assertEqual(argv[0], "scp")
+        # port and identity are still passed with scp's own flags
+        self.assertEqual(argv[argv.index("-P") + 1], "2222")
+        self.assertEqual(argv[argv.index("-i") + 1], keyfile)
+        # both -o values survive, each paired with its own -o flag
+        self.assertEqual(argv.count("-o"), 2)
+        self.assertIn("StrictHostKeyChecking=no", argv)
+        self.assertIn("ConnectTimeout=8", argv)
+        # the attached form passes through unchanged
+        self.assertIn("-oUserKnownHostsFile=/dev/null", argv)
+        # ssh-only / scp-unsafe options are still not forwarded
+        self.assertNotIn("-C", argv)
+        # src/dst remain the last two tokens
+        self.assertEqual(argv[-2:], ["/tmp/local.txt",
+                                     "tester@dev-host.example:/tmp/remote.txt"])
+        # no bare "-o" may be immediately followed by another bare "-o"
+        for i in range(len(argv) - 1):
+            if argv[i] == "-o":
+                self.assertNotEqual(argv[i + 1], "-o")
+        # a lone trailing "-o" (no value) is dropped, never emitted bare
+        t2 = dv.SshTransport({"host": "h", "user": "u",
+                              "extra_options": ["-o"]}, ["pmd3"])
+        argv2 = t2.scp_argv("/tmp/a", "h:/tmp/b")
+        self.assertNotIn("-o", argv2)
 
     def test_ssh_password_file_never_on_command_line(self):
         pwfile = os.path.join(self.tmp.name, "pw.txt")
@@ -770,7 +814,7 @@ class DeviceVerifyTest(unittest.TestCase):
             remote = argv[-1]
             if "mkdir -p" in remote:
                 return dv.ExecResult(0, "", "")
-            if "--version" in remote:
+            if remote.endswith("version"):
                 return dv.ExecResult(0, "9.9", "")
             if "usbmux list" in remote:
                 return dv.ExecResult(0, "Device", "")
@@ -840,7 +884,7 @@ class DeviceVerifyTest(unittest.TestCase):
                 return super().command_line(args) + " password=leet-secret"
 
         t2 = NoisyTransport()
-        t2.respond(lambda a: a == ["--version"], handler_ok("9.9"))
+        t2.respond(lambda a: a == ["version"], handler_ok("9.9"))
         t2.respond(lambda a: a[:2] == ["usbmux", "list"], handler_ok("Device"))
         t2.respond(lambda a: a[:2] == ["apps", "list"],
                   handler_ok("com.example.app\n"))

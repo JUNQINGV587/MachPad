@@ -299,7 +299,7 @@ ignored.
 | `transport.ssh` | `host`, `user`, `port`, `identity_file`/`password_file`, `extra_options`, `remote_scratch` |
 | `pymobiledevice3` | command prefix, default `["pymobiledevice3"]` |
 | `launch` | `argv_template` (default `["developer","dvt","launch","--stream","{bundle_id}"]`) and `timeout_s` |
-| `self_check` | overrides for the version/device/installed-apps/crash-list probes |
+| `self_check` | overrides for the version/device/installed-apps/crash-list probes (version probe defaults to `pymobiledevice3 version`) |
 | `timeouts` | `initial_s` (launch wait, default 120), `total_s` (hard stop, default 900), `per_command_s` (default 120), `poll_s` (default 2) |
 | `input_hook` | `path` (container-relative), `actions`, `clear_first` |
 | `steps` | ordered list of check steps (below) |
