@@ -434,9 +434,14 @@ naming any app or engine:
   the app). Becoming first responder raises the system keyboard, including CJK
   IME composition; a small label previews the marked text until it commits.
   The engine attaches its client during startup, before the app is active —
-  when UIKit does not present the keyboard — so the bridge retries on
-  app-active / window-key notifications and delayed attempts, and re-raises
-  the keyboard whenever the engine (re)focuses the client.
+  when UIKit does not present the keyboard — so the bridge retries on a
+  polled app-active / key-window state and a few delayed attempts, and
+  re-raises the keyboard whenever the engine (re)focuses the client. The
+  poll never registers an `NSNotificationCenter` observer: registrations
+  made through the shim's `addObserver:` hook race with CoreFoundation's
+  lazy notification-center initialization at cold start, so the hook
+  serializes every forwarded registration on one lock, drops malformed
+  input, and the bridge polls instead of observing.
 - **Debug channel** — the scripted-input file accepts `text <utf8>` (commit
   text through the bridge's real path), `mark <text>` / `unmark` (stage and
   commit IME composition), `del` (delete one character) and `kb` (re-trigger

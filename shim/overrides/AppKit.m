@@ -196,9 +196,20 @@ static void ShimWorkspaceActivation(BOOL active) {
 // Mac games often register for window-key / app-active notifications in their own frame loop,
 // after the window already became key (on macOS that happens later). Tell such late observers
 // the current state once, as if it had just happened (No Man's Sky: focus flag from DidBecomeKey).
+//
+// Registration thread safety: engine threads register from wherever they run, and
+// concurrent registration while CoreFoundation lazily initializes the notification
+// center races inside CFSet (cold-start crash: _CFXNotificationRegisterObserver ->
+// CFSetGetValue -> CFHash -> objc_msgSend(0x10)). Serialize every forwarded
+// registration on one lock (exception-safe, re-entrant) and drop malformed input,
+// so no caller can take the process down through this hook.
 static IMP gAddObserver;
+static id gAddObserverLock;
 static void ShimAddObserver(NSNotificationCenter *self, SEL _cmd, id observer, SEL sel, NSString *name, id object) {
+    if (!observer || !sel) return;  // malformed input: never register, never forward
+    @synchronized (gAddObserverLock) {
     ((void (*)(id, SEL, id, SEL, id, id))gAddObserver)(self, _cmd, observer, sel, name, object);
+    }
     if (self != NSNotificationCenter.defaultCenter || !name || !gWindows.count) return;
     if (UIApplication.sharedApplication.applicationState == UIApplicationStateBackground) return;
     NSWindow *w = gWindows.lastObject;
@@ -214,6 +225,7 @@ static void ShimAddObserver(NSNotificationCenter *self, SEL _cmd, id observer, S
     });
 }
 __attribute__((constructor)) static void HookLateObservers(void) {
+    gAddObserverLock = [NSObject new];  // dedicated lock token, created before the hook is installed
     gAddObserver = method_setImplementation(class_getInstanceMethod(NSNotificationCenter.class, @selector(addObserver:selector:name:object:)), (IMP)ShimAddObserver);
 }
 
@@ -1237,6 +1249,7 @@ static NSEvent *ShimTakeEvent(uint64_t mask, BOOL dequeue) {
 // The text bridge lives further down this file; the debug channel below
 // routes text operations to it through this entry point.
 static void ShimDebugTextInputOp(NSString *op, NSString *body);
+static void ShimTextBridgeKeyboardRetry(NSString *via);
 
 // MARK: Scripted input (debug channel)
 // We push a file into the app container at Documents/shim_input.txt with lines
@@ -2121,8 +2134,8 @@ static void ShimDebugTextInputOp(NSString *op, NSString *body) {
 // during startup, before the app is active, and UIKit only presents the
 // keyboard for a first responder in the key window of an active app — a single
 // becomeFirstResponder at attach time can therefore silently fail. Retry on
-// the app-active / window-key notifications and a few delayed attempts, and
-// re-raise whenever the engine (re)focuses the client.
+// a polled app-active / key-window state (no notification registration) and a
+// few delayed attempts, and re-raise whenever the engine (re)focuses the client.
 static void ShimTextBridgeKeyboardRetry(NSString *via) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gShimTextClient || !gShimTextInputView) return;
@@ -2137,23 +2150,44 @@ static void ShimTextBridgeKeyboardRetry(NSString *via) {
     });
 }
 
-@interface ShimKeyboardRetryObserver : NSObject
-@end
-@implementation ShimKeyboardRetryObserver
-- (void)shimAppActive:(NSNotification *)n { ShimTextBridgeKeyboardRetry(@"appActive"); }
-- (void)shimWindowKey:(NSNotification *)n { ShimTextBridgeKeyboardRetry(@"windowKey"); }
-@end
+// Keyboard presentation trigger: poll, do not observe. Registering an
+// NSNotificationCenter observer here would route through the shim's
+// addObserver hook, and registrations racing with CoreFoundation's lazy
+// notification-center initialization crash the process at cold start (the
+// same race the engine's own registrations hit). A plain main-run-loop timer
+// adds no registration path at all: it checks (app active && key window)
+// every 0.5 s and cycles the responder on each transition into focus, which
+// is what the app-active / window-key observers used to do.
+static NSTimer *gShimKbPollTimer;
+static BOOL gShimKbHadFocus;
+
+static void ShimTextBridgeKeyboardPollTick(NSTimer *timer) {
+    if (!gShimTextClient || !gShimTextInputView) return;
+    BOOL active = UIApplication.sharedApplication.applicationState == UIApplicationStateActive;
+    BOOL key = NO;
+    for (UIWindow *w in UIApplication.sharedApplication.windows) {
+        if (w.isKeyWindow) { key = YES; break; }
+    }
+    BOOL focused = active && key;
+    if (focused && !gShimKbHadFocus) {
+        // Cycle the responder so UIKit presents the keyboard: a responder set
+        // while the app is inactive presents nothing, and becomeFirstResponder
+        // on an existing first responder is a no-op.
+        [gShimTextInputView resignFirstResponder];
+        [gShimTextInputView becomeFirstResponder];
+        SHIMLog(@"SHIM text bridge keyboard poll cycle firstResponder=%d state=%ld", gShimTextInputView.isFirstResponder, (long)UIApplication.sharedApplication.applicationState);
+    }
+    gShimKbHadFocus = focused;
+}
 
 static void ShimTextBridgeRegisterKeyboardRetry(void) {
-    static dispatch_once_t once;
-    static ShimKeyboardRetryObserver *obs;
-    dispatch_once(&once, ^{
-        obs = [ShimKeyboardRetryObserver new];
-        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
-        [nc addObserver:obs selector:@selector(shimAppActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
-        [nc addObserver:obs selector:@selector(shimWindowKey:) name:UIWindowDidBecomeKeyNotification object:nil];
-        SHIMLog(@"SHIM text bridge keyboard retry observers registered");
-    });
+    if (gShimKbPollTimer) return;  // already polling
+    gShimKbHadFocus = NO;
+    gShimKbPollTimer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
+        ShimTextBridgeKeyboardPollTick(t);
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:gShimKbPollTimer forMode:NSRunLoopCommonModes];
+    SHIMLog(@"SHIM text bridge keyboard poll started (0.5s tick, no observer registration)");
 }
 
 // Attach a text client. via distinguishes the signal: "makeFirstResponder" is
@@ -2206,6 +2240,8 @@ static void ShimTextBridgeDetach(void) {
     if (!gShimTextClient) return;
     SHIMLog(@"SHIM text bridge detach client=%@", NSStringFromClass([gShimTextClient class]));
     gShimTextClient = nil;
+    [gShimKbPollTimer invalidate];  // polling stops with the client
+    gShimKbPollTimer = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
         [gShimTextInputView resignFirstResponder];
         [gShimTextInputView resetLedger];

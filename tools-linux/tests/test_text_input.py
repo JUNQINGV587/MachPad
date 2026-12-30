@@ -17,6 +17,10 @@ Standalone — no pytest, no build, no device. Verifies:
     path's offsets predate it and are out of scope);
   * the sources carry no absolute host paths (/data/...) or credential-shaped
     strings;
+  * card 09d R2 fix markers: the bridge polls for keyboard presentation
+    instead of registering NSNotificationCenter observers (cold-start
+    registration race), and the addObserver hook serializes forwarded
+    registrations and drops malformed input;
   * docs/LINUX.md and docs/LINUX.zh.md each gained the matching section
     (native text input bridge) before their references section.
 
@@ -54,9 +58,14 @@ MARKERS = [
     # debug text injection.
     "imp == (IMP)ShimMissing",                # stub-IMP guard: stubs never clients
     "ShimTextBridgeKeyboardRetry",            # keyboard retry path
-    "UIApplicationDidBecomeActiveNotification",  # app-active retry trigger
-    "UIWindowDidBecomeKeyNotification",       # window-key retry trigger
     "via=%@",                                 # attach source is logged
+    # Card 09d: R2 fix - the bridge polls for keyboard presentation instead
+    # of registering NSNotificationCenter observers (cold-start registration
+    # race), and the addObserver hook serializes forwarded registrations.
+    "ShimTextBridgeKeyboardPollTick",         # polled keyboard trigger
+    "ShimTextBridgeRegisterKeyboardRetry",    # polling timer lifecycle
+    "@synchronized (gAddObserverLock)",       # serialized registration hook
+    "if (!observer || !sel) return",          # malformed-input guard
     "ShimTextInputViewEnsure",                # lazy input-view creation
     'isEqualToString:@"text"',                # debug: text <utf8>
     'isEqualToString:@"mark"',                # debug: mark <text>
@@ -139,6 +148,51 @@ class TestBridgeContent(unittest.TestCase):
                              "%s contains an absolute host path" % APPKIT)
             self.assertIsNone(CRED.search(body),
                               "%s contains a credential-shaped string" % APPKIT)
+
+
+class TestR2Fix(unittest.TestCase):
+    """Card 09d: the startup NSNotificationCenter registration race (R2).
+
+    The cold-start crash stack ran through the shim's addObserver hook into
+    CoreFoundation's lazy notification-center initialization. The fix has two
+    halves, both verified statically here: the hook serializes every forwarded
+    registration on one lock and drops malformed input; the text bridge never
+    registers observers (it polls the app-active / key-window state instead).
+    """
+
+    def _appkit(self, d):
+        return read(os.path.join(d, APPKIT)).decode("utf-8")
+
+    def test_observer_hook_is_serialized(self):
+        for d in DIRS.values():
+            body = self._appkit(d)
+            start = body.index("static void ShimAddObserver(")
+            end = body.index("__attribute__((constructor)) static void HookLateObservers", start)
+            fn = body[start:end]
+            self.assertIn("@synchronized (gAddObserverLock)", fn,
+                          "%s: ShimAddObserver does not serialize the forwarded registration" % APPKIT)
+            self.assertIn("if (!observer || !sel) return", fn,
+                          "%s: ShimAddObserver lacks the malformed-input guard" % APPKIT)
+            ctor = body[end:]
+            self.assertIn("gAddObserverLock = [NSObject new]", ctor,
+                          "%s: the lock token is not created before the hook is installed" % APPKIT)
+
+    def test_bridge_polls_instead_of_observing(self):
+        for d in DIRS.values():
+            body = self._appkit(d)
+            self.assertNotIn("ShimKeyboardRetryObserver", body,
+                             "%s: the bridge observer class must be gone (poll instead)" % APPKIT)
+            start = body.index(BRIDGE_BEGIN)
+            end = body.index(BRIDGE_END, start)
+            section = body[start:end]
+            self.assertNotIn("addObserver:", section,
+                             "%s: bridge section must not register NSNotificationCenter observers" % APPKIT)
+            self.assertIn("ShimTextBridgeKeyboardPollTick", section,
+                          "%s: bridge section lacks the polling tick" % APPKIT)
+            self.assertIn("ShimTextBridgeRegisterKeyboardRetry", section,
+                          "%s: bridge section lacks the polling lifecycle" % APPKIT)
+            self.assertIn("timerWithTimeInterval", section,
+                          "%s: the poll must be a plain timer (no registration path)" % APPKIT)
 
 
 class TestDocsSection(unittest.TestCase):
