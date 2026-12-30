@@ -17,6 +17,7 @@ For an app-specific bug, contribute a minimal generic reproduction or a generic 
 - Treat every commit message, issue, pull request description, comment and release note as public.
 - Do not include credentials, certificates, provisioning profiles, personal account identifiers, private paths, or build outputs (IPAs, app bundles).
 - Verify from a clean clone: the public tree must build and run using only tracked files. Do not depend on local scripts, blocklists, mounts or absolute paths.
+- Before every commit (including amends and merges), review the staged diff and commit message for scope, content-boundary and clean-clone compliance, then run the available checks. Record both in the commit message with `Discipline-Review: <what was reviewed / conclusion>` and `Process-Scan: <checks run and result>` trailers.
 
 ## Reporting
 
