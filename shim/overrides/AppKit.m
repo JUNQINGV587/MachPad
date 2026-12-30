@@ -185,11 +185,20 @@ SHIM_RESOLVE
 - (NSArray *)runningApplications { return @[NSRunningApplication.currentApplication]; }
 @end
 
+// One lock serializes both directions of the notification-center mutation
+// race: hook-forwarded observer registrations and the shim's own notification
+// posts (activation / window-key / controller replays). A post racing a
+// registration while CoreFoundation lazily initializes the center tears its
+// dependent-notification state (cold-start crash: CFSetGetValue -> objc_msgSend(0x10)).
+static id gAddObserverLock;
+
 static void ShimWorkspaceActivation(BOOL active) {
-    [NSWorkspace.sharedWorkspace.notificationCenter
-        postNotificationName:active ? NSWorkspaceDidActivateApplicationNotification : NSWorkspaceDidDeactivateApplicationNotification
-                      object:NSWorkspace.sharedWorkspace
-                    userInfo:@{NSWorkspaceApplicationKey: NSRunningApplication.currentApplication}];
+    @synchronized (gAddObserverLock) {
+        [NSWorkspace.sharedWorkspace.notificationCenter
+            postNotificationName:active ? NSWorkspaceDidActivateApplicationNotification : NSWorkspaceDidDeactivateApplicationNotification
+                          object:NSWorkspace.sharedWorkspace
+                        userInfo:@{NSWorkspaceApplicationKey: NSRunningApplication.currentApplication}];
+    }
 }
 
 // MARK: late observers
@@ -204,7 +213,6 @@ static void ShimWorkspaceActivation(BOOL active) {
 // registration on one lock (exception-safe, re-entrant) and drop malformed input,
 // so no caller can take the process down through this hook.
 static IMP gAddObserver;
-static id gAddObserverLock;
 static void ShimAddObserver(NSNotificationCenter *self, SEL _cmd, id observer, SEL sel, NSString *name, id object) {
     if (!observer || !sel) return;  // malformed input: never register, never forward
     @synchronized (gAddObserverLock) {
@@ -224,9 +232,30 @@ static void ShimAddObserver(NSNotificationCenter *self, SEL _cmd, id observer, S
         if (o) ((void (*)(id, SEL, id))objc_msgSend)(o, sel, [NSNotification notificationWithName:name object:sender]);
     });
 }
+// Inert observer used once at load time to force the default notification
+// center's lazy initialization to complete on this single (pre-main) thread.
+@interface ShimPreInitObserver : NSObject
++ (instancetype)shared;
+- (void)shimPreInitNoop:(NSNotification *)n;
+@end
+@implementation ShimPreInitObserver
++ (instancetype)shared { static id o; static dispatch_once_t once; dispatch_once(&once, ^{ o = [self new]; }); return o; }
+- (void)shimPreInitNoop:(NSNotification *)n {}
+@end
+
 __attribute__((constructor)) static void HookLateObservers(void) {
     gAddObserverLock = [NSObject new];  // dedicated lock token, created before the hook is installed
     gAddObserver = method_setImplementation(class_getInstanceMethod(NSNotificationCenter.class, @selector(addObserver:selector:name:object:)), (IMP)ShimAddObserver);
+    // The cold-start crash is a race inside CoreFoundation's lazy
+    // notification-center initialization: a registration that runs while the
+    // center's dependent-notification state is half-built dereferences
+    // garbage. Hook-level serialization cannot help when the racing caller
+    // bypasses the hook (UIKit/Foundation register through CF directly).
+    // Completing one registration here — single-threaded, before any engine
+    // thread starts — builds that state once, so every later registration
+    // (engine or internal) finds it initialized and never races. The
+    // observer itself is inert.
+    [[NSNotificationCenter defaultCenter] addObserver:[ShimPreInitObserver shared] selector:@selector(shimPreInitNoop:) name:nil object:nil];
 }
 
 // MARK: NSResponder / NSView
@@ -955,7 +984,7 @@ static void ShimNotify(NSWindow *w, NSString *name) {
     SEL sel = NSSelectorFromString([NSString stringWithFormat:@"window%@:", name]);
     NSNotification *n = [NSNotification notificationWithName:[NSString stringWithFormat:@"NSWindow%@Notification", name] object:w];
     if ([w.delegate respondsToSelector:sel]) ((void (*)(id, SEL, id))objc_msgSend)(w.delegate, sel, n);
-    [NSNotificationCenter.defaultCenter postNotification:n];
+    @synchronized (gAddObserverLock) { [NSNotificationCenter.defaultCenter postNotification:n]; }
 }
 
 
@@ -2570,7 +2599,7 @@ static void ShimPostApp(NSString *name, SEL delegateSel) {
     NSApplication *app = NSApp;
     NSNotification *n = [NSNotification notificationWithName:name object:app];
     if ([app.delegate respondsToSelector:delegateSel]) [app.delegate performSelector:delegateSel withObject:n];
-    [NSNotificationCenter.defaultCenter postNotification:n];
+    @synchronized (gAddObserverLock) { [NSNotificationCenter.defaultCenter postNotification:n]; }
 }
 - (void)sceneWillResignActive:(UIScene *)scene {
     SHIMLog(@"SHIM scene sceneWillResignActive (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
@@ -2601,10 +2630,10 @@ static void ShimPostApp(NSString *name, SEL delegateSel) {
     NSNotification *did = [NSNotification notificationWithName:NSApplicationDidFinishLaunchingNotification object:app];
     if ([app.delegate respondsToSelector:@selector(applicationWillFinishLaunching:)])
         [app.delegate performSelector:@selector(applicationWillFinishLaunching:) withObject:will];
-    [NSNotificationCenter.defaultCenter postNotification:will];
+    @synchronized (gAddObserverLock) { [NSNotificationCenter.defaultCenter postNotification:will]; }
     if ([app.delegate respondsToSelector:@selector(applicationDidFinishLaunching:)])
         [app.delegate performSelector:@selector(applicationDidFinishLaunching:) withObject:did];
-    [NSNotificationCenter.defaultCenter postNotification:did];
+    @synchronized (gAddObserverLock) { [NSNotificationCenter.defaultCenter postNotification:did]; }
     // macOS activates the app after launch; the scene became active before the game's launch code
     // registered for it (No Man's Sky ignores input until it hears this).
     if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
@@ -2623,10 +2652,10 @@ static void ShimPostApp(NSString *name, SEL delegateSel) {
     if (!replay || replay.boolValue) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         for (GCController *c in GCController.controllers) {
             SHIMLog(@"SHIM replaying controller connect for %@", c.vendorName);
-            [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidConnectNotification object:c];
+            @synchronized (gAddObserverLock) { [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidConnectNotification object:c]; }
         }
         for (GCMouse *m in GCMouse.mice)
-            [NSNotificationCenter.defaultCenter postNotificationName:GCMouseDidConnectNotification object:m];
+            @synchronized (gAddObserverLock) { [NSNotificationCenter.defaultCenter postNotificationName:GCMouseDidConnectNotification object:m]; }
     });
     // Games with their own loop: hand the thread back (no-op otherwise). Not from here: this runs
     // inside a main-queue block, and parking the stack mid-block would wedge the main queue for
