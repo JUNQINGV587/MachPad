@@ -1034,21 +1034,19 @@ static void *(*ShimNextDlopen)(const char *, int);
 static int (*ShimNextDlopenPreflight)(const char *);
 static void *ShimRealDlopen(const char *path, int flags) {
     if (!ShimNextDlopen) {
-        ShimNextDlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
-        if (!ShimNextDlopen) {
-            void *h = RealLibc("dlopen") ? dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY) : NULL;
-            if (h) ShimNextDlopen = (void *(*)(const char *, int))dlsym(h, "dlopen");
-        }
+        // Resolve through the system library handle: RealLibc() opens libSystem without going
+        // through dlopen(), and dlsym() on that handle never re-enters the interposed entry.
+        void *h = RealLibc("dlopen");
+        if (h) ShimNextDlopen = (void *(*)(const char *, int))dlsym(h, "dlopen");
+        if (!ShimNextDlopen) ShimNextDlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
     }
     return ShimNextDlopen ? ShimNextDlopen(path, flags) : NULL;
 }
 static int ShimRealDlopenPreflight(const char *path) {
     if (!ShimNextDlopenPreflight) {
-        ShimNextDlopenPreflight = (int (*)(const char *))dlsym(RTLD_NEXT, "dlopen_preflight");
-        if (!ShimNextDlopenPreflight) {
-            void *h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
-            if (h) ShimNextDlopenPreflight = (int (*)(const char *))dlsym(h, "dlopen_preflight");
-        }
+        void *h = RealLibc("dlopen");
+        if (h) ShimNextDlopenPreflight = (int (*)(const char *))dlsym(h, "dlopen_preflight");
+        if (!ShimNextDlopenPreflight) ShimNextDlopenPreflight = (int (*)(const char *))dlsym(RTLD_NEXT, "dlopen_preflight");
     }
     return ShimNextDlopenPreflight ? ShimNextDlopenPreflight(path) : 0;
 }
