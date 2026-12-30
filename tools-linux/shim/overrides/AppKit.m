@@ -2101,9 +2101,7 @@ static void ShimDebugTextInputOp(NSString *op, NSString *body) {
             [v deleteBackward];  // ledger delete + key 51 re-injection
             SHIMLog(@"SHIM text bridge debug del fired");
         } else if ([op isEqualToString:@"kb"]) {
-            BOOL was = v.isFirstResponder;
-            [v becomeFirstResponder];
-            SHIMLog(@"SHIM text bridge kb firstResponder=%d (was=%d) state=%ld", v.isFirstResponder, was, (long)UIApplication.sharedApplication.applicationState);
+            ShimTextBridgeKeyboardRetry(@"debug-kb");  // cycle: force presentation
         } else if ([op isEqualToString:@"unmark"]) {
             NSString *m = v.marked;
             if (m.length) [v insertText:m];  // IME-style final commit
@@ -2128,7 +2126,12 @@ static void ShimDebugTextInputOp(NSString *op, NSString *body) {
 static void ShimTextBridgeKeyboardRetry(NSString *via) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!gShimTextClient || !gShimTextInputView) return;
-        if (gShimTextInputView.isFirstResponder) return;
+        // UIKit presents the keyboard only when the responder is made first
+        // responder while the app is active and its window key. A responder
+        // set while inactive (the startup attach) stays set but presents
+        // nothing, and becomeFirstResponder on an existing first responder
+        // is a no-op — so cycle the responder to force presentation.
+        [gShimTextInputView resignFirstResponder];
         [gShimTextInputView becomeFirstResponder];
         SHIMLog(@"SHIM text bridge keyboard retry via=%@ firstResponder=%d state=%ld", via, gShimTextInputView.isFirstResponder, (long)UIApplication.sharedApplication.applicationState);
     });
