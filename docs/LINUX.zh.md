@@ -640,6 +640,68 @@ easy/multi/slist 接口面：
 写一个云存储键；`cloudget <key>` 读回（日志含大小与截断预览）；`clouddel <key>`
 删除一个键。
 
+## 16. 场景生命周期：旋转、分屏、外接屏
+
+默认情况下，转换后的应用以 `UIRequiresFullScreen=true` 和单场景清单打包：
+场景锁定在设备全屏、单一方向。这是对 Mac 应用最安全的配置（单窗口、单尺寸、
+无多任务意外），但也意味着应用无法旋转、无法被 iPad 多任务调整尺寸。本节记录
+让旋转与尺寸变化安全的可选场景生命周期支持。
+
+### Plist 配置
+
+`Info-ios.plist` 模板（`tools-linux/shim/`、`shim/`、
+`examples/probe-linux/`——保持字节一致）现在设置：
+
+* `UIRequiresFullScreen` 为 `false`，允许 Slide Over / Split View /
+  Stage Manager 调整场景尺寸；
+* `UISupportedInterfaceOrientations`（竖屏、左横屏、右横屏）与
+  `UISupportedInterfaceOrientations~ipad`（全四向，含倒置竖屏），允许系统
+  旋转场景。
+
+`UIApplicationSupportsMultipleScenes` 刻意保持 `false`。已评估但放弃外接屏
+场景配置（`UIWindowSceneSessionRoleExternalDisplay`）：启用多场景后系统可能
+为外接显示器连接第二个场景，而围绕单一全屏窗口构建的 Mac 应用对第二场景没有
+明确行为——出现不可用第二画面的风险大于收益。shim 仍做了防御（见下）：若平台
+真的送来外接屏场景，只记录日志并忽略，而不是崩溃或抢走主窗口。
+
+### Shim 行为
+
+`shim/overrides/AppKit.m`（字节一致镜像到
+`tools-linux/shim/overrides/`）新增：
+
+* **方向报告**：根视图控制器实现 `supportedInterfaceOrientations`（iPad 全
+  方向、iPhone 除倒置外全方向）与 `shouldAutorotate` = YES，系统才会旋转并
+  调整场景。
+* **变化扇出**：`viewWillTransitionToSize:withTransitionCoordinator:`、
+  `viewDidLayoutSubviews`、`traitCollectionDidChange:` 检测尺寸/方向/特征
+  变化。每次变化时，shim 把 UIKit 窗口 frame 同步到实时屏幕边界，重新同步每个
+  游戏窗口的逻辑 frame（经 `ShimLogicalScreenBounds`，读实时边界），并重发
+  `NSWindowDidResizeNotification`（`ShimNotify ... @"DidResize"`）——与引擎
+  在 macOS 上处理窗口 resize 所用的通知相同。引擎重新查询
+  `[NSScreen mainScreen] frame`（现在返回实时边界）并重建渲染目标。触摸注入
+  在事件时读取同一组实时辅助函数，因此无需单独失效坐标缓存。
+* **日志**：`SHIM scene resize ...`、`SHIM scene orientation ...` 与几何
+  快照（`SHIM scene screensize ...`），含窗口/屏幕/逻辑边界、显示缩放与方向。
+* **外接屏**：`scene:willConnectToSession:` 检查 `session.role`；外接屏场景
+  只得到一个普通窗口和一行日志——不挂游戏窗口、不装虚拟手柄、不请求
+  ProMotion、不做启动交接。主场景不受影响。
+
+### 调试通道
+
+两个新的 `shim_input` 命令（向 `Documents/shim_input.txt` 推文件）：
+
+| 命令 | 作用 |
+| --- | --- |
+| `screensize` | 记录当前窗口/屏幕/逻辑边界、显示缩放与方向 |
+| `orient l\|p\|u\|d` | 经 `requestGeometryUpdateWithPreferences:`（iOS 16+，`respondsToSelector` 保护）请求几何更新（左横屏/竖屏/倒置/右横屏）；失败只记日志，绝不致命 |
+
+### 局限
+
+* 尺寸变化支持已通过静态检查与调试通道验证；完整的真机旋转/分屏运行留给设备
+  验证环节（卡 15b）。
+* 引擎对运行中尺寸变化的反应取决于引擎本身：有的引擎在
+  `NSWindowDidResizeNotification` 上干净地重建渲染目标，有的可能需要自己的
+  resize 路径。shim 提供通知与实时边界；某个引擎能否正确重绘是引擎特有的。
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`

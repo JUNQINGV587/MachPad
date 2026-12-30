@@ -773,6 +773,82 @@ Debug channel (shim_input, needs `Documents/shim_debug.txt`):
 | `cloudget <key>` | read one key back (size + truncated preview in the log) |
 | `clouddel <key>` | remove one key |
 
+## 16. Scene lifecycle: rotation, split view, external display
+
+By default the converted app ships with `UIRequiresFullScreen=true` and a
+single-scene manifest: the scene is locked to the device's full screen in one
+orientation. That is the safest configuration for a Mac app (one window, one
+size, no multitasking surprises), but it also means the app cannot rotate and
+cannot be resized by iPad multitasking. This section documents the opt-in
+scene-lifecycle support that makes rotation and resize safe.
+
+### Plist configuration
+
+The `Info-ios.plist` templates (`tools-linux/shim/`, `shim/`,
+`examples/probe-linux/` — kept byte-identical) now set:
+
+* `UIRequiresFullScreen` to `false` so Slide Over / Split View / Stage
+  Manager can resize the scene;
+* `UISupportedInterfaceOrientations` (portrait, landscape left, landscape
+  right) and `UISupportedInterfaceOrientations~ipad` (all four, including
+  portrait-upside-down) so the system may rotate the scene.
+
+`UIApplicationSupportsMultipleScenes` deliberately stays `false`. An
+external-display scene configuration (`UIWindowSceneSessionRoleExternalDisplay`)
+was evaluated and left out: with multiple scenes enabled the system can
+connect a second scene for an attached display, and a Mac app built around a
+single full-screen window has no defined behaviour for a second scene — the
+risk of an unusable second surface outweighs the benefit. The shim still
+defends against it (see below): if the platform ever delivers an
+external-display scene, it is logged and ignored rather than crashing or
+stealing the main window.
+
+### Shim behaviour
+
+`shim/overrides/AppKit.m` (mirrored byte-identical into
+`tools-linux/shim/overrides/`) adds:
+
+* **Orientation reporting** on the root view controller:
+  `supportedInterfaceOrientations` (all on iPad, all-but-upside-down on
+  iPhone) and `shouldAutorotate` = YES, so the system will rotate and resize
+  the scene.
+* **Change fan-out**: `viewWillTransitionToSize:withTransitionCoordinator:`,
+  `viewDidLayoutSubviews` and `traitCollectionDidChange:` detect size /
+  orientation / trait changes. On every change the shim syncs the UIKit
+  window frame to the live screen bounds, re-syncs each game window's logical
+  frame (through `ShimLogicalScreenBounds`, which reads the live bounds), and
+  re-posts `NSWindowDidResizeNotification` (`ShimNotify ... @"DidResize"`)
+  — the same notification the engine already handles after a window resize on
+  macOS. The engine re-queries `[NSScreen mainScreen] frame` (which now
+  returns the live bounds) and rebuilds its render targets. Touch injection
+  reads the same live helpers at event time, so no separate coordinate cache
+  needs invalidating.
+* **Logging**: `SHIM scene resize ...`, `SHIM scene orientation ...` and a
+  geometry snapshot (`SHIM scene screensize ...`) with window / screen /
+  logical bounds, display scale and orientation.
+* **External display**: `scene:willConnectToSession:` checks
+  `session.role`; an external-display scene gets a plain window, a log line,
+  and nothing else — no game windows attached, no virtual pad, no ProMotion
+  request, no launch handoff. The main scene is unaffected.
+
+### Debug channel
+
+Two new `shim_input` commands (push a file to `Documents/shim_input.txt`):
+
+| Command | Effect |
+| --- | --- |
+| `screensize` | log the current window / screen / logical bounds, display scale and orientation |
+| `orient l\|p\|u\|d` | request a geometry update (landscape left / portrait / upside-down / landscape right) via `requestGeometryUpdateWithPreferences:` (iOS 16+, `respondsToSelector`-guarded); failure is logged, never fatal |
+
+### Limits
+
+* Resize support is verified statically and through the debug channel; a full
+  on-device rotation / split-view run is deferred to the device-verification
+  pass (card 15b).
+* The engine's reaction to a mid-run resize depends on the engine: some
+  rebuild render targets cleanly on `NSWindowDidResizeNotification`, others
+  may need their own resize path. The shim provides the notification and the
+  live bounds; whether a given engine redraws correctly is engine-specific.
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`

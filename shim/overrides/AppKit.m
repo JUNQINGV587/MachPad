@@ -1188,6 +1188,121 @@ SHIM_RESOLVE
 @property (nonatomic, strong) NSWindow *window;
 @end
 
+// MARK: Scene geometry (rotation / split view / external display)
+// The scene is no longer guaranteed to stay full screen: with
+// UIRequiresFullScreen=false the system may rotate it, resize it (Slide Over /
+// Split View / Stage Manager) or attach an external-display scene. The size and
+// orientation queries below always read the live window / scene instead of a
+// fixed pixel assumption, and every change fans out to the game through the
+// existing NSWindowDidResizeNotification path (ShimNotify "DidResize"), so the
+// engine re-queries NSScreen frame and rebuilds its render targets the way it
+// does after a window resize on macOS. Touch injection reads the same helpers
+// (ShimScreenBounds / ShimDisplayScale / host view bounds) at event time, so no
+// separate coordinate cache needs invalidating.
+static UIWindowScene *gShimMainWindowScene;   // the scene that owns the Mac windows
+static NSInteger gShimLastOrientation = -1;   // last observed interface orientation
+static void ShimSceneResizeNotify(void);
+static void ShimSceneLogGeometry(NSString *event);
+
+static UIWindowScene *ShimActiveWindowScene(void) {
+    if (gWindow && gWindow.windowScene) return gWindow.windowScene;
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class]) continue;
+        if (scene.activationState != UISceneActivationStateForegroundActive) continue;
+        return (UIWindowScene *)scene;
+    }
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if ([scene isKindOfClass:UIWindowScene.class]) return (UIWindowScene *)scene;
+    }
+    return nil;
+}
+
+static NSInteger ShimInterfaceOrientation(UIWindowScene *scene) {
+    if (!scene) return -1;
+    return (NSInteger)scene.interfaceOrientation;
+}
+
+static NSString *ShimOrientationName(NSInteger o) {
+    switch (o) {
+        case UIInterfaceOrientationPortrait: return @"portrait";
+        case UIInterfaceOrientationPortraitUpsideDown: return @"portraitUpsideDown";
+        case UIInterfaceOrientationLandscapeLeft: return @"landscapeLeft";
+        case UIInterfaceOrientationLandscapeRight: return @"landscapeRight";
+        default: return @"unknown";
+    }
+}
+
+// Resize fan-out: sync the shim window frame to the live screen bounds and
+// re-notify every game window, exactly the notifications ShimAttach sends on
+// first attach. The engine's window listener re-queries [NSScreen mainScreen]
+// frame (which reads the live bounds through ShimLogicalScreenBounds) and
+// rebuilds its render targets on resize.
+static void ShimSceneResizeNotify(void) {
+    CGRect bounds = ShimScreenBounds();
+    CGRect logical = ShimLogicalScreenBounds();
+    if (gWindow && bounds.size.width > 0 && bounds.size.height > 0) {
+        gWindow.frame = bounds;
+        for (UIView *v in gWindow.subviews) {
+            if (v == gRootVC.view) continue;  // root view auto-resizes with the window
+            v.frame = bounds;
+        }
+    }
+    if (gRootVC.view) gRootVC.view.frame = bounds;
+    for (NSWindow *w in gWindows) {
+        w.frame = logical;
+        if (w.contentView) w.contentView.frame = logical;
+        ShimNotify(w, @"DidResize");
+    }
+}
+
+static void ShimSceneLogGeometry(NSString *event) {
+    UIWindowScene *scene = ShimActiveWindowScene();
+    CGRect bounds = ShimScreenBounds();
+    CGRect logical = ShimLogicalScreenBounds();
+    CGFloat scale = ShimDisplayScale();
+    NSInteger o = ShimInterfaceOrientation(scene);
+    gShimLastOrientation = o;
+    SHIMLog(@"SHIM scene %@ orientation=%@ window=%.0fx%.0f screen=%.0fx%.0f logical=%.0fx%.0f scale=%.2f",
+            event, ShimOrientationName(o),
+            gWindow ? gWindow.bounds.size.width : 0, gWindow ? gWindow.bounds.size.height : 0,
+            bounds.size.width, bounds.size.height,
+            logical.size.width, logical.size.height, scale);
+}
+
+// Debug channel: "screensize" logs the current geometry; "orient l|p|u|d"
+// requests a geometry update (iOS 16+ requestGeometryUpdateWithPreferences:,
+// respondsToSelector-guarded; logs an error when the platform refuses).
+static void ShimSceneScreensizeOp(void) {
+    ShimSceneLogGeometry(@"screensize");
+}
+
+static void ShimSceneOrientOp(NSString *which) {
+    UIWindowScene *scene = ShimActiveWindowScene();
+    if (!scene) { SHIMLog(@"SHIM scene orient: no window scene"); return; }
+    Class prefsClass = nil;
+    if (@available(iOS 16.0, *)) prefsClass = UIWindowSceneGeometryPreferencesIOS.class;
+    id prefs = nil;
+    if (prefsClass && [prefsClass instancesRespondToSelector:@selector(setInterfaceOrientations:)]) {
+        prefs = [[prefsClass alloc] init];
+    }
+    UIInterfaceOrientationMask mask;
+    if ([which isEqualToString:@"l"]) mask = UIInterfaceOrientationMaskLandscapeLeft;
+    else if ([which isEqualToString:@"r"]) mask = UIInterfaceOrientationMaskLandscapeRight;
+    else if ([which isEqualToString:@"p"]) mask = UIInterfaceOrientationMaskPortrait;
+    else if ([which isEqualToString:@"u"]) mask = UIInterfaceOrientationMaskPortraitUpsideDown;
+    else { SHIMLog(@"SHIM scene orient: unknown target %@ (want l|r|p|u)", which); return; }
+    if (prefs) [prefs setInterfaceOrientations:mask];
+    SEL sel = @selector(requestGeometryUpdateWithPreferences:errorHandler:);
+    if (![scene respondsToSelector:sel]) {
+        SHIMLog(@"SHIM scene orient: requestGeometryUpdate unavailable on this iOS version");
+        return;
+    }
+    NSError *err = nil;
+    ((void (*)(id, SEL, id, void *))objc_msgSend)(scene, sel, prefs, (void *)&err);
+    if (err) SHIMLog(@"SHIM scene orient: geometry update failed domain=%@ code=%ld", err.domain, (long)err.code);
+    else SHIMLog(@"SHIM scene orient: requested %@ (mask %lu)", which, (unsigned long)mask);
+}
+
 @implementation NSWindowController
 SHIM_RESOLVE
 - (instancetype)initWithWindow:(NSWindow *)w { if ((self = [super init])) { _window = w; w.windowController = self; } return self; }
@@ -1351,8 +1466,16 @@ static void ShimPollInputFile(void) {
             } else if ([p[0] isEqualToString:@"achstatus"]) {
                 // Game Center / cloud availability + degradation reasons.
                 ShimGameServicesDebugOp(@"achstatus", nil);
+            } else if ([p[0] isEqualToString:@"screensize"]) {
+                // Scene geometry snapshot: window/screen/logical bounds, scale, orientation.
+                ShimSceneScreensizeOp();
             }
             continue;
+        }
+        if ([p[0] isEqualToString:@"orient"] && p.count >= 2) {
+            // Request a geometry update: orient l|p|u|d (deterministic rotation
+            // verification on device). Failure is logged, never fatal.
+            ShimSceneOrientOp(p[1]);
         }
         if ([p[0] isEqualToString:@"http"] && p.count >= 2) {
             // Debug channel: GET through the libcurl bridge (dlsym into
@@ -1862,6 +1985,52 @@ static NSUInteger ShimMacModifiers(UIKeyModifierFlags f) {
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (BOOL)canBecomeFirstResponder { return YES; }
 - (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; [self becomeFirstResponder]; }
+
+// Rotation / resize support (card: scene lifecycle). The Mac app behind the
+// shim expects a resizable, rotatable surface: report every iPad orientation,
+// let the system autorotate, and on every size/orientation/trait change sync
+// the game window and re-notify it through the existing resize path.
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad)
+        return UIInterfaceOrientationMaskAll;
+    return UIInterfaceOrientationMaskAllButUpsideDown;
+}
+- (BOOL)shouldAutorotate { return YES; }
+- (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        (void)ctx;
+        CGRect nb = self.view.bounds;
+        SHIMLog(@"SHIM scene resize to %.0fx%.0f (transition complete)", nb.size.width, nb.size.height);
+        ShimSceneResizeNotify();
+        ShimSceneLogGeometry(@"resize");
+    }];
+}
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    UIWindowScene *scene = self.view.window.windowScene;
+    NSInteger o = ShimInterfaceOrientation(scene);
+    if (o != gShimLastOrientation) {
+        SHIMLog(@"SHIM scene orientation changed to %@", ShimOrientationName(o));
+        ShimSceneLogGeometry(@"orientation");
+        ShimSceneResizeNotify();
+    }
+}
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
+    [super traitCollectionDidChange:previousTraitCollection];
+    if (@available(iOS 17.0, *)) {
+        if ([self.traitCollection displayScale] != previousTraitCollection.displayScale ||
+            [self.traitCollection horizontalSizeClass] != previousTraitCollection.horizontalSizeClass) {
+            ShimSceneLogGeometry(@"traits");
+            ShimSceneResizeNotify();
+        }
+    } else {
+        if (self.traitCollection.displayScale != previousTraitCollection.displayScale) {
+            ShimSceneLogGeometry(@"traits");
+            ShimSceneResizeNotify();
+        }
+    }
+}
 - (void)sendPresses:(NSSet<UIPress *> *)presses down:(BOOL)down {
     for (UIPress *press in presses) {
         UIKey *key = press.key;
@@ -2508,7 +2677,33 @@ static void ShimVpadBringFront(void) {
 @end
 
 @implementation ShimSceneDelegate
+
+// External-display scenes: the Mac app is a single-window app; an attached
+// display would get its own scene. With UIApplicationSupportsMultipleScenes
+// false the system normally does not deliver one, but when it does (or on a
+// future platform change) we must not grab it into the main window path: the
+// game's window, notification fan-out and touch base all belong to the main
+// scene. So an external-display scene only logs and keeps a plain window; the
+// main scene continues unaffected.
+static BOOL ShimIsExternalDisplayScene(UISceneSession *session) {
+    NSString *role = session.role;
+    return [role isEqualToString:@"UIWindowSceneSessionRoleExternalDisplay"] ||
+           [role isEqualToString:@"UISceneSessionRoleExternalDisplay"];
+}
+
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    if (ShimIsExternalDisplayScene(session)) {
+        // Log-only external display scene: no game windows, no vpad, no
+        // ProMotion request, no launch handoff. Keeps a plain window so the
+        // system has somewhere to draw if it insists on connecting one.
+        SHIMLog(@"SHIM scene external display connect role=%@ - logging only, main scene unaffected", session.role);
+        self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+        self.window.rootViewController = [UIViewController new];
+        self.window.backgroundColor = UIColor.blackColor;
+        [self.window makeKeyAndVisible];
+        return;
+    }
+    gShimMainWindowScene = (UIWindowScene *)scene;
     self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
     gWindow = self.window;
     gRootVC = [ShimViewController new];
@@ -2518,6 +2713,17 @@ static void ShimVpadBringFront(void) {
     for (NSWindow *w in gWindows) ShimAttach(w);
     ShimVpadInstall();
     ShimRequestHighRefreshRate((UIWindowScene *)scene);
+    // Log the scene geometry right after connect. Screen bounds here come from
+    // the window/scene itself (ShimScreenBounds prefers gWindow.bounds), so
+    // this is accurate even before the game's windows attach their host views.
+    {
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        NSInteger o = (NSInteger)ws.interfaceOrientation;
+        gShimLastOrientation = o;
+        SHIMLog(@"SHIM scene connect orientation=%@ window=%.0fx%.0f screenScale=%.2f",
+                ShimOrientationName(o), ws.coordinateSpace.bounds.size.width,
+                ws.coordinateSpace.bounds.size.height, ws.screen.scale);
+    }
 
     static BOOL launched;
     if (launched) return;
@@ -2550,8 +2756,14 @@ static void ShimPostApp(NSString *name, SEL delegateSel) {
     ShimPostApp(@"NSApplicationWillUnhideNotification", @selector(applicationWillUnhide:));
     ShimPostApp(@"NSApplicationDidUnhideNotification", @selector(applicationDidUnhide:));
 }
+- (void)sceneDidDisconnect:(UIScene *)scene {
+    SHIMLog(@"SHIM scene sceneDidDisconnect (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
+}
+
 - (void)sceneDidBecomeActive:(UIScene *)scene {
     SHIMLog(@"SHIM scene sceneDidBecomeActive (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
+    if ([scene isKindOfClass:UIWindowScene.class] && !ShimIsExternalDisplayScene(scene.session))
+        ShimSceneLogGeometry(@"becameActive");
     ShimPostApp(@"NSApplicationWillBecomeActiveNotification", @selector(applicationWillBecomeActive:));
     ShimPostApp(@"NSApplicationDidBecomeActiveNotification", @selector(applicationDidBecomeActive:));
     ShimWorkspaceActivation(YES);
