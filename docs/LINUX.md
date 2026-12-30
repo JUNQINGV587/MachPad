@@ -405,6 +405,51 @@ override.
   section documents the bridge at source level; output must still be confirmed
   on a device before any app that depends on it is considered working.
 
+## 10. Native text input bridge
+
+macOS text input reaches an app through the platform text system: the app's
+text field becomes first responder, the system keyboard and IME (including CJK
+composition) deliver committed text to the field's text client
+(`insertText:replacementRange:`), and key events are interpreted by
+`-[NSView interpretKeyEvents:]`. On iPad none of that machinery exists in
+the shim's fake AppKit, so a focused field shows a caret but no keyboard and
+no text ever arrives. The AppKit override (`libShim_AppKit`) carries a
+generic bridge (`shim/overrides/AppKit.m`, mirrored byte-identically in
+`tools-linux/shim/overrides/`) that supplies the missing pieces without
+naming any app or engine:
+
+- **Detection** — when an app's text subsystem starts editing, it creates its
+  platform text client (an AppKit view implementing
+  `insertText:replacementRange:` — e.g. SDL's cocoa field editor), adds it
+  to the window and calls `makeFirstResponder:`. The shim's fake
+  `NSWindow`/`NSView` detect that contract with a direct class lookup (so
+  the missing-selector stubs never match it) and hand the client to the
+  bridge; removing the client from its superview tears it down again.
+- **Input surface** — the bridge activates a real `UITextInput` view (a
+  2 pt strip at the screen bottom whose `hitTest` passes touches through to
+  the app). Becoming first responder raises the system keyboard, including CJK
+  IME composition; a small label previews the marked text until it commits.
+- **Text delivery** — committed text (`insertText:`), including multi-byte
+  IME output, is forwarded to the engine client's
+  `insertText:replacementRange:` exactly as the platform text system would;
+  composition stays local until the user picks a candidate. Backspace is
+  re-injected as the same key-down event the hardware keyboard path uses, so
+  the app's own key handling (selection, field limits) sees a genuine press.
+- **Hardware keyboards** — `-[NSView interpretKeyEvents:]` now forwards
+  self-inserting characters to the receiver's text-client contract, so a
+  physical keyboard produces text through the app's existing path.
+- **Teardown** — when the client goes away or first responder moves elsewhere,
+  the bridge resigns the UIKit view and returns first responder to the root
+  controller (the hardware keyboard path resumes).
+
+Boundaries: the bridge is contract-based — no executable addresses, offsets,
+app names or private paths; autocorrect and autocapitalisation are off (the
+app owns editing); the marked-text preview is a plain label, not a rich text
+view. It compiles inside the existing `libShim_AppKit` pipeline; on-device
+keyboard behaviour (IME composition, candidate bars, field focus handoff) must
+be confirmed on a device before any app that depends on it is considered
+working.
+
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`

@@ -44,6 +44,12 @@ static NSMutableArray<NSWindow *> *gWindows;
 static UIViewController *gRootVC;
 static UIWindow *gWindow;
 
+// Native text input bridge (implementation in the bridge section below).
+static id gShimTextClient;  // engine-side text client: insertText:replacementRange:
+static void ShimTextBridgeAttach(id client);
+static void ShimTextBridgeDetach(void);
+static BOOL ShimIsTextClient(id v);
+
 static CGRect ShimScreenBounds(void) {
     if (gWindow) {
         CGRect b = gWindow.bounds;
@@ -342,8 +348,10 @@ SHIM_RESOLVE
     CGFloat s = ShimDisplayScale();
     v.hostView.frame = CGRectMake(v.frame.origin.x / s, v.frame.origin.y / s, v.frame.size.width / s, v.frame.size.height / s);
     [_hostView addSubview:v.hostView];
+    if (ShimIsTextClient(v)) ShimTextBridgeAttach(v);  // engine added its text-input client
 }
 - (void)removeFromSuperview {
+    if (self == gShimTextClient) ShimTextBridgeDetach();  // engine removed its text-input client
     [_superview.shimSubviews removeObject:self];
     _superview = nil;
     [_hostView removeFromSuperview];
@@ -361,6 +369,22 @@ SHIM_RESOLVE
         if (h) return h;
     }
     return self;
+}
+// The platform text system routes key events to the first responder through
+// -[NSView interpretKeyEvents:]; SDL's cocoa backend calls it on its field
+// editor when text input is active. Forward self-inserting characters to the
+// receiver's own text-client contract so hardware keyboards produce text
+// through the engine's existing path. Control characters are skipped: they
+// arrive (and are handled) as key events.
+- (void)interpretKeyEvents:(NSArray<NSEvent *> *)events {
+    for (NSEvent *e in events) {
+        NSString *s = e.characters;
+        if (s.length == 0) continue;
+        unichar c = [s characterAtIndex:0];
+        if (c < 0x20 || c == 0x7f) continue;
+        if (class_getInstanceMethod(object_getClass(self), @selector(insertText:replacementRange:)))
+            ((void (*)(id, SEL, id, NSRange))objc_msgSend)(self, @selector(insertText:replacementRange:), s, NSMakeRange(0, 0));
+    }
 }
 - (void)setNeedsDisplay:(BOOL)flag {}
 - (void)setLayerContentsRedrawPolicy:(NSInteger)policy {}
@@ -1054,7 +1078,12 @@ SHIM_RESOLVE
 - (BOOL)isVisible { return [gWindows containsObject:self]; }
 - (NSScreen *)screen { return [NSScreen mainScreen]; }
 - (void)makeKeyWindow { [self makeKeyAndOrderFront:nil]; }
-- (BOOL)makeFirstResponder:(id)r { _shimFirstResponder = r; return YES; }
+- (BOOL)makeFirstResponder:(id)r {
+    _shimFirstResponder = r;
+    if (ShimIsTextClient(r)) ShimTextBridgeAttach(r);       // engine wants text input
+    else if (gShimTextClient) ShimTextBridgeDetach();       // focus left the text client
+    return YES;
+}
 - (id)firstResponder { return _shimFirstResponder ?: self.contentView; }
 - (void)sendEvent:(NSEvent *)e {
     id target = (e.type == NSEventTypeKeyDown || e.type == NSEventTypeKeyUp || e.type == NSEventTypeFlagsChanged)
@@ -1711,10 +1740,326 @@ static NSUInteger ShimMacModifiers(UIKeyModifierFlags f) {
         ShimDispatch(e);
     }
 }
-- (void)pressesBegan:(NSSet<UIPress *> *)p withEvent:(UIPressesEvent *)e { [self sendPresses:p down:YES]; }
-- (void)pressesEnded:(NSSet<UIPress *> *)p withEvent:(UIPressesEvent *)e { [self sendPresses:p down:NO]; }
-- (void)pressesCancelled:(NSSet<UIPress *> *)p withEvent:(UIPressesEvent *)e { [self sendPresses:p down:NO]; }
 @end
+
+// ---------------------------------------------------------------------------
+// Native text input bridge: when the engine's text subsystem needs text input
+// it creates its platform text client — an AppKit view implementing
+// -insertText:replacementRange: (the public text-input contract; SDL's cocoa
+// backend uses exactly this shape for its field editor) — adds it to the
+// window and makes it first responder. We detect that contract on the shim's
+// fake AppKit classes and, in place of the (absent) platform text system,
+// activate a real UIKit text input view so the system keyboard appears,
+// including CJK IME composition. Committed text is handed to the engine
+// client's -insertText:replacementRange: exactly as the platform text system
+// would; composition stays local; backspace is re-injected as the same
+// key-down event the hardware keyboard path uses. Nothing here names a
+// particular app or engine: the hook is the public text-client interface, and
+// no executable addresses or offsets are involved.
+// ---------------------------------------------------------------------------
+@interface ShimTextPosition : UITextPosition
+@property (nonatomic) NSInteger offset;
+@end
+@implementation ShimTextPosition
+@end
+
+@interface ShimTextRange : UITextRange
+@property (nonatomic, strong) ShimTextPosition *start;
+@property (nonatomic, strong) ShimTextPosition *end;
+@end
+@implementation ShimTextRange
+@end
+
+// Minimal tokenizer: the keyboard may ask the input view for one; boundary
+// granularity is not meaningful for an app-owned field, so positions/ranges
+// degrade to the caret and the empty range.
+@interface ShimTextInputTokenizer : NSObject <UITextInputTokenizer>
+@end
+@implementation ShimTextInputTokenizer
+- (UITextRange *)rangeEnclosingPosition:(UITextPosition *)position withGranularity:(UITextGranularity)granularity inDirection:(UITextDirection)direction { return nil; }
+- (BOOL)isPosition:(UITextPosition *)position atBoundary:(UITextGranularity)granularity inDirection:(UITextDirection)direction { return NO; }
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position toBoundary:(UITextGranularity)granularity inDirection:(UITextDirection)direction { return position; }
+- (BOOL)isPosition:(UITextPosition *)position withinTextUnit:(UITextGranularity)granularity inDirection:(UITextDirection)direction { return NO; }
+@end
+
+static UILabel *gShimMarkedLabel;
+
+// Composition preview: shows the IME's marked text (pinyin etc.) until it is
+// committed, so the user can see what they are building. The game's own field
+// keeps showing committed text only.
+static void ShimTextInputShowMarked(NSString *marked) {
+    if (!gRootVC.view) return;
+    if (!gShimMarkedLabel) {
+        gShimMarkedLabel = [[UILabel alloc] initWithFrame:CGRectMake(0, 60, gRootVC.view.bounds.size.width, 28)];
+        gShimMarkedLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        gShimMarkedLabel.textAlignment = NSTextAlignmentCenter;
+        gShimMarkedLabel.textColor = [UIColor colorWithWhite:1 alpha:0.85];
+        gShimMarkedLabel.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+        gShimMarkedLabel.font = [UIFont systemFontOfSize:17];
+        [gRootVC.view addSubview:gShimMarkedLabel];
+    }
+    gShimMarkedLabel.text = marked ?: @"";
+    gShimMarkedLabel.hidden = gShimMarkedLabel.text.length == 0;
+}
+
+@interface ShimTextInputView : UIView <UITextInput>
+@property (nonatomic, strong) NSMutableString *buffer;  // committed through this surface
+@property (nonatomic, strong) NSMutableString *marked;  // IME composition; not forwarded
+@property (nonatomic) NSInteger selStart;
+@property (nonatomic) NSInteger selEnd;
+- (void)resetLedger;
+@end
+
+@implementation ShimTextInputView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _buffer = [NSMutableString new];
+        _marked = [NSMutableString new];
+    }
+    return self;
+}
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event { return nil; }  // game touches pass through
+
+- (void)resetLedger {
+    [self.buffer setString:@""];
+    [self.marked setString:@""];
+    self.selStart = self.selEnd = 0;
+    ShimTextInputShowMarked(nil);
+}
+
+// --- positions: offsets span the committed buffer, then the marked text ---
+- (NSInteger)totalLength { return (NSInteger)self.buffer.length + (NSInteger)self.marked.length; }
+- (NSInteger)offOf:(UITextPosition *)p {
+    return [p isKindOfClass:ShimTextPosition.class] ? ((ShimTextPosition *)p).offset : 0;
+}
+- (ShimTextPosition *)pos:(NSInteger)off {
+    ShimTextPosition *p = [ShimTextPosition new];
+    p.offset = MAX(0, MIN(off, (NSInteger)[self totalLength]));
+    return p;
+}
+- (NSString *)substringFrom:(NSInteger)a to:(NSInteger)b {
+    if (b <= a) return @"";
+    NSInteger bl = (NSInteger)self.buffer.length;
+    NSMutableString *out = [NSMutableString string];
+    if (a < bl) [out appendString:[self.buffer substringWithRange:NSMakeRange(MAX(0, a), MIN(b, bl) - MAX(0, a))]];
+    NSInteger ma = MAX(a, bl);
+    if (b > ma) [out appendString:[self.marked substringWithRange:NSMakeRange(ma - bl, b - ma)]];
+    return out;
+}
+
+// --- UIKeyInput / committed text ---
+- (NSString *)text { return [self substringFrom:0 to:(NSInteger)[self totalLength]]; }
+- (BOOL)hasText { return [self totalLength] > 0; }
+
+- (void)injectDeleteKey {
+    // Re-inject as the hardware keyboard's delete key so the engine's own key
+    // handling (selection, field limits, sound) sees a genuine key press.
+    NSEvent *e = [NSEvent new];
+    e.type = NSEventTypeKeyDown;
+    e.keyCode = 51;  // kVK_Delete
+    e.characters = @"\x7f";
+    e.charactersIgnoringModifiers = @"\x7f";
+    e.modifierFlags = gModifiers;
+    e.timestamp = CACurrentMediaTime();
+    e.locationInWindow = gMouse;
+    ShimDispatch(e);
+}
+
+- (void)insertText:(NSString *)text {
+    if (text.length == 0) return;
+    if (self.marked.length) { [self.marked setString:@""]; ShimTextInputShowMarked(nil); }  // commit ends composition
+    [self.buffer appendString:text];
+    self.selStart = self.selEnd = (NSInteger)[self totalLength];
+    id client = gShimTextClient;
+    if (client && [client respondsToSelector:@selector(insertText:replacementRange:)]) {
+        ((void (*)(id, SEL, id, NSRange))objc_msgSend)(client, @selector(insertText:replacementRange:), text, NSMakeRange(0, 0));
+        SHIMLog(@"SHIM text bridge insert %lu chars -> client", (unsigned long)text.length);
+    } else {
+        SHIMLog(@"SHIM text bridge insert %lu chars (no client)", (unsigned long)text.length);
+    }
+}
+
+- (void)deleteBackward {
+    if (self.marked.length) { [self unmarkText]; return; }  // composition absorbs backspace first
+    if (self.buffer.length) {
+        [self.buffer deleteCharactersInRange:NSMakeRange(self.buffer.length - 1, 1)];
+        self.selStart = self.selEnd = (NSInteger)[self totalLength];
+    }
+    [self injectDeleteKey];
+    SHIMLog(@"SHIM text bridge deleteBackward injected");
+}
+
+// --- UITextInput ---
+- (NSString *)textInRange:(UITextRange *)range {
+    if (![range isKindOfClass:ShimTextRange.class]) return @"";
+    ShimTextRange *r = (ShimTextRange *)range;
+    return [self substringFrom:r.start.offset to:r.end.offset];
+}
+- (void)replaceRange:(UITextRange *)range withText:(NSString *)text {
+    // Quick-type-bar / replacement flow: drop the replaced span from the
+    // ledger, mirror the deletes into the engine, then commit the new text.
+    if (![range isKindOfClass:ShimTextRange.class]) { [self insertText:text]; return; }
+    ShimTextRange *r = (ShimTextRange *)range;
+    NSInteger a = MIN(r.start.offset, r.end.offset), b = MAX(r.start.offset, r.end.offset);
+    NSInteger bl = (NSInteger)self.buffer.length;
+    if (a >= 0 && b <= bl && b > a) {  // span inside the committed ledger
+        NSMutableString *nb = [NSMutableString stringWithString:self.buffer];
+        [nb deleteCharactersInRange:NSMakeRange(a, b - a)];
+        [self.buffer setString:nb];
+        for (NSInteger i = 0; i < b - a; i++) [self injectDeleteKey];
+    }
+    if (self.marked.length) [self unmarkText];
+    if (text.length) [self insertText:text];
+}
+- (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange {
+    if (markedText.length == 0) { [self unmarkText]; return; }
+    [self.marked setString:markedText];
+    ShimTextInputShowMarked(markedText);
+    SHIMLog(@"SHIM text bridge marked len=%lu", (unsigned long)markedText.length);
+}
+- (void)unmarkText {
+    if (self.marked.length) {
+        [self.marked setString:@""];
+        ShimTextInputShowMarked(nil);
+        SHIMLog(@"SHIM text bridge unmark");
+    }
+}
+- (UITextRange *)markedTextRange {
+    if (!self.marked.length) return nil;
+    NSInteger a = (NSInteger)self.buffer.length;
+    return [self textRangeFromPosition:[self pos:a] toPosition:[self pos:a + (NSInteger)self.marked.length]];
+}
+- (NSDictionary *)markedTextStyle { return nil; }
+- (void)setMarkedTextStyle:(NSDictionary *)style {}
+- (UITextRange *)selectedTextRange {
+    return [self textRangeFromPosition:[self pos:self.selStart] toPosition:[self pos:self.selEnd]];
+}
+- (void)setSelectedTextRange:(UITextRange *)range {
+    if ([range isKindOfClass:ShimTextRange.class]) {
+        ShimTextRange *r = (ShimTextRange *)range;
+        self.selStart = MIN(r.start.offset, r.end.offset);
+        self.selEnd = MAX(r.start.offset, r.end.offset);
+    }
+}
+- (UITextPosition *)beginningOfDocument { return [self pos:0]; }
+- (UITextPosition *)endOfDocument { return [self pos:(NSInteger)[self totalLength]]; }
+- (UITextRange *)textRangeFromPosition:(UITextPosition *)fromPosition toPosition:(UITextPosition *)toPosition {
+    ShimTextRange *r = [ShimTextRange new];
+    r.start = [self pos:[self offOf:fromPosition]];
+    r.end = [self pos:[self offOf:toPosition]];
+    return r;
+}
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position offset:(NSInteger)offset {
+    return [self pos:[self offOf:position] + offset];
+}
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position inDirection:(UITextLayoutDirection)direction offset:(NSInteger)offset {
+    NSInteger off = [self offOf:position];
+    if (direction == UITextLayoutDirectionRight) off += offset;
+    else if (direction == UITextLayoutDirectionLeft) off -= offset;
+    return [self pos:off];
+}
+- (NSComparisonResult)comparePosition:(UITextPosition *)position toPosition:(UITextPosition *)other {
+    NSInteger a = [self offOf:position], b = [self offOf:other];
+    return a < b ? NSOrderedAscending : (a > b ? NSOrderedDescending : NSOrderedSame);
+}
+- (NSInteger)offsetFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)to { return [self offOf:to] - [self offOf:from]; }
+- (id<UITextInputTokenizer>)tokenizer {
+    static ShimTextInputTokenizer *t;
+    if (!t) t = [ShimTextInputTokenizer new];
+    return t;
+}
+- (void)setInputDelegate:(id<UITextInputDelegate>)delegate {}
+- (id<UITextInputDelegate>)inputDelegate { return nil; }
+- (UITextPosition *)positionWithinRange:(UITextRange *)range farthestInDirection:(UITextLayoutDirection)direction {
+    if (![range isKindOfClass:ShimTextRange.class]) return [self pos:0];
+    ShimTextRange *r = (ShimTextRange *)range;
+    NSInteger off = (direction == UITextLayoutDirectionRight || direction == UITextLayoutDirectionDown) ? r.end.offset : r.start.offset;
+    return [self pos:off];
+}
+- (UITextRange *)characterRangeByExtendingPosition:(UITextPosition *)position inDirection:(UITextLayoutDirection)direction {
+    // Word-ish extension around a caret (stops at spaces): covers the
+    // keyboard's shift-select and double-tap flows.
+    NSInteger off = [self offOf:position];
+    NSInteger total = (NSInteger)[self totalLength];
+    NSInteger i = off;
+    if (direction == UITextLayoutDirectionLeft || direction == UITextLayoutDirectionUp) {
+        while (i > 0) {
+            unichar c = [[self substringFrom:i - 1 to:i] characterAtIndex:0];
+            if (c == ' ' || c == '\n') break;
+            i--;
+        }
+        return [self textRangeFromPosition:[self pos:i] toPosition:[self pos:off]];
+    }
+    while (i < total) {
+        unichar c = [[self substringFrom:i to:i + 1] characterAtIndex:0];
+        if (c == ' ' || c == '\n') break;
+        i++;
+    }
+    return [self textRangeFromPosition:[self pos:off] toPosition:[self pos:i]];
+}
+- (NSWritingDirection)baseWritingDirectionForPosition:(UITextPosition *)position inDirection:(UITextStorageDirection)direction { return NSWritingDirectionNatural; }
+- (void)setBaseWritingDirection:(NSWritingDirection)writingDirection forRange:(UITextRange *)range {}
+- (CGRect)firstRectForRange:(UITextRange *)range { return self.bounds; }
+- (CGRect)caretRectForPosition:(UITextPosition *)position { return self.bounds; }
+- (NSArray<UITextSelectionRect *> *)selectionRectsForRange:(UITextRange *)range { return @[]; }
+- (UITextPosition *)closestPositionToPoint:(CGPoint)point { return [self pos:(NSInteger)[self totalLength]]; }
+- (UITextPosition *)closestPositionToPoint:(CGPoint)point withinRange:(UITextRange *)range { return [self closestPositionToPoint:point]; }
+- (UITextRange *)characterRangeAtPoint:(CGPoint)point { return nil; }
+
+// --- UITextInputTraits: plain keyboard, no autocorrect (the app owns editing) ---
+- (UIKeyboardType)keyboardType { return UIKeyboardTypeDefault; }
+- (UITextAutocorrectionType)autocorrectionType { return UITextAutocorrectionTypeNo; }
+- (UITextAutocapitalizationType)autocapitalizationType { return UITextAutocapitalizationTypeNone; }
+- (UITextSpellCheckingType)spellCheckingType { return UITextSpellCheckingTypeNo; }
+- (UIReturnKeyType)returnKeyType { return UIReturnKeyDefault; }
+- (BOOL)enablesReturnKeyAutomatically { return NO; }
+- (UITextSmartQuotesType)smartQuotesType { return UITextSmartQuotesTypeNo; }
+- (UITextSmartDashesType)smartDashesType { return UITextSmartDashesTypeNo; }
+- (UITextSmartInsertDeleteType)smartInsertDeleteType { return UITextSmartInsertDeleteTypeNo; }
+- (UIView *)inputAccessoryView { return nil; }
+@end
+
+static ShimTextInputView *gShimTextInputView;
+
+static BOOL ShimIsTextClient(id v) {
+    if (!v || [v isKindOfClass:UIView.class]) return NO;
+    // A real text client implements the platform text-input contract on its
+    // own class chain. The shim's fake classes only gain such selectors
+    // through the missing-selector stubs once actually dispatched, so a
+    // direct lookup on the concrete class identifies engine-side clients
+    // (e.g. SDL's field editor) without matching every shim view.
+    return class_getInstanceMethod(object_getClass(v), @selector(insertText:replacementRange:)) != NULL;
+}
+
+static void ShimTextBridgeAttach(id client) {
+    if (!client || client == gShimTextClient) return;
+    gShimTextClient = client;
+    SHIMLog(@"SHIM text bridge attach client=%@", NSStringFromClass([client class]));
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gRootVC.view) return;
+        if (!gShimTextInputView) {
+            CGRect b = gRootVC.view.bounds;
+            gShimTextInputView = [[ShimTextInputView alloc] initWithFrame:CGRectMake(0, MAX(0, b.size.height - 2), b.size.width, 2)];
+            gShimTextInputView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+            [gRootVC.view addSubview:gShimTextInputView];
+        }
+        [gShimTextInputView resetLedger];
+        [gShimTextInputView becomeFirstResponder];  // the system keyboard (incl. CJK IME) appears
+    });
+}
+
+static void ShimTextBridgeDetach(void) {
+    if (!gShimTextClient) return;
+    SHIMLog(@"SHIM text bridge detach client=%@", NSStringFromClass([gShimTextClient class]));
+    gShimTextClient = nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [gShimTextInputView resignFirstResponder];
+        [gShimTextInputView resetLedger];
+        if (gRootVC) [gRootVC becomeFirstResponder];  // give the hardware keyboard path back
+    });
+}
 
 @interface ShimAppDelegate : UIResponder <UIApplicationDelegate>
 @end

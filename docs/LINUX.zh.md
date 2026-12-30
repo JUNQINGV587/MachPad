@@ -357,6 +357,38 @@ macOS 应用通过音频图（AUGraph/AudioUnit）发声、通过 CoreAudio HAL 
 - 真机发声是单独的验证步骤：本节描述的是源码层面的桥接；依赖它的应用在
   视为可用之前，仍需在真机上确认实际出声。
 
+## 10. 原生文本输入桥接
+
+macOS 的文本输入经由平台文本系统到达应用：文本框成为第一响应者，系统键盘与
+输入法（含中文 IME 组合）把已提交文本送进文本客户端的
+`insertText:replacementRange:`，按键事件由 `-[NSView interpretKeyEvents:]`
+解释。iPad 上 shim 的假 AppKit 没有这套机制，于是文本框能聚焦、显示光标，
+却没有键盘，文本也永远到不了应用。AppKit 覆盖层（`libShim_AppKit`）内置
+一个通用桥接（`shim/overrides/AppKit.m`，与 `tools-linux/shim/overrides/`
+逐字节一致），不依赖任何具体应用或引擎：
+
+- **检测** —— 应用文本子系统开始编辑时，会创建平台文本客户端（实现
+  `insertText:replacementRange:` 的 AppKit 视图，例如 SDL 的 cocoa 字段编
+  辑器），加入窗口并调用 `makeFirstResponder:`。shim 的假 `NSWindow`/`NSView`
+  用直接的类方法查询识别这一契约（缺失符号桩不会命中它），把客户端交给桥接；
+  客户端被移出父视图时再拆除。
+- **输入面** —— 桥接激活一个真正的 `UITextInput` 视图（屏幕底部 2 点高的
+  细条，`hitTest` 把触摸原样放行给应用）。它成为第一响应者即唤起系统键盘，
+  包括中文 IME 组合；顶部一个小标签在提交前预览组合中的文本。
+- **文本投递** —— 已提交文本（`insertText:`，含多字节 IME 输出）按平台文本
+  系统的原样转给引擎客户端的 `insertText:replacementRange:`；组合文本在用户
+  选定候选词前留在本地。退格被重新注入为硬件键盘路径使用的同一种按键按下
+  事件，应用自身的按键处理（选区、字段限制）看到的是真实按键。
+- **物理键盘** —— `-[NSView interpretKeyEvents:]` 现在把自插入字符转给接收者
+  的文本客户端契约，物理键盘经应用既有路径产出文本。
+- **拆除** —— 客户端消失或第一响应者移走时，桥接让 UIKit 视图 resign，并把
+  第一响应者还给根控制器（硬件键盘路径恢复）。
+
+边界：桥接基于契约——无内存地址、偏移、应用名或私有路径；自动更正与自动大写
+关闭（编辑归应用管）；组合文本预览是普通标签，不是富文本视图。它在现有
+`libShim_AppKit` 管线内编译；真机键盘行为（IME 组合、候选栏、焦点切换）必须
+在设备上确认之后，依赖它的应用才算可用。
+
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`

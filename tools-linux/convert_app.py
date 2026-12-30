@@ -356,6 +356,7 @@ def build_shim(name, missing_p, kinds_p, hand_classes, target, foreign_p, out, s
     n_stubs) with display placeholders and writes nothing.
     """
     frameworks = os.path.join(out, "Frameworks")
+    os.makedirs(frameworks, exist_ok=True)  # rebuild-shim passes a fresh --out; the full-conversion path creates it in layout
     cmd = [CLANG, "-fobjc-arc", "-fblocks", "-target", "arm64-apple-ios17.0", "-isysroot", SDK,
            "-dynamiclib", "-install_name", f"@rpath/libShim_{name}.dylib",
            "-Wno-incompatible-library-redeclaration",
@@ -368,6 +369,7 @@ def build_shim(name, missing_p, kinds_p, hand_classes, target, foreign_p, out, s
     if dry:
         srcs = [f"Shim_{name}.m (generated stub source, {len(missing_p)} stubs)", COMPAT] + ovr
         return dylib, cmd, srcs, len(missing_p)
+    os.makedirs(shim_src_dir, exist_ok=True)  # rebuild-shim passes a fresh --out; main() already created it
     src = os.path.join(shim_src_dir, f"Shim_{name}.m")
     open(src, "w").write(gen_stub_source(name, missing_p, kinds_p, hand_classes))
     srcs = [src, COMPAT] + ovr
