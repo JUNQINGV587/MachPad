@@ -915,6 +915,45 @@ crash the process to verify the reporting end to end:
 * On-device verification (crashsegv/crashabort/crashexc producing the report
   lines, the container file and a system `.ips`) is recorded per build in the
   private proof log.
+## 18. Mod-platform service: the UGC bridge
+
+Games that support user-generated content query a platform workshop service
+through the Steam API. Without a Steam client those calls used to return the
+generic zero stub, so the in-game "Extra Content" / mod UI stayed empty with
+no diagnostic trail. `shim/steam/steam_api_stub.c` now answers the common
+`ISteamUGC` queries with safe degradation and logs every answered slot.
+
+### What the bridge does
+
+* `vt_ugc` is a new vtable covering the inferred `ISteamUGC` v015 layout
+  (slot indices are INFERRED from the Steamworks SDK header declaration
+  order; they were not verified against a live client). Both
+  `STEAMUGC_INTERFACE_VERSION015` (the version engines actually request,
+  verified by string in the child-process binary) and `...021` map to it.
+* Answered slots degrade safely: `GetNumSubscribedItems` -> 0,
+  `GetSubscribedItems` -> 0, `GetItemState` -> 0 (none/not installed),
+  `GetItemInstallInfo` / `GetItemDownloadInfo` -> false with zeroed out-params,
+  `GetItemTitle` / `GetItemMetadata` / `GetQueryUGCResult` -> 0/NULL,
+  `SubscribeItem` / `UnsubscribeItem` / `SetUserItemVote` -> 0,
+  `DownloadItem` -> false, `CreateQueryUGCRequest` / `GetQueryUGCNumItems` ->
+  0, `GetItemUpdateProgress` -> 0. Unknown slots keep the zero stub.
+* Every answered slot logs once through `gs_log_slot(2, slot, ...)` (tag
+  `ugc`), so a device run confirms or corrects the inferred mapping; the log
+  line order on device reveals which slots the engine really calls.
+* Pointer arguments are only written through when the existing `gs_ptr_ok()`
+  check says they look like plausible user-space pointers, so a bogus handle
+  can never corrupt the caller's memory.
+
+### Behaviour and limits
+
+* Startup and non-UGC paths are unchanged: unknown interfaces still fall
+  back to the all-zero `vt_default`, and a process that never requests the
+  UGC interface sees no difference.
+* The bridge is generic: no app names, no private paths, no credentials.
+* Slot indices are inference; the per-slot log is the correction channel.
+  On-device verification (which slots fire, in what order) is recorded per
+  build in the private proof log.
+
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`

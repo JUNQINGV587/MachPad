@@ -758,6 +758,38 @@ name、reason 与 `callStackSymbols`（最多 32 帧）记录到 stderr 与同�
   更少帧——pc/lr 对总会记录。
 * 真机验证（crashsegv/crashabort/crashexc 产生报告行、容器文件与系统
   `.ips`）按构建记录在私有 proof 日志。
+## 18. 模组平台服务：UGC 桥接
+
+支持用户生成内容的游戏会通过 Steam API 查询平台创意工坊服务。没有 Steam
+客户端时，这些调用原本只返回通用零桩，游戏内「额外内容」/模组界面因此一
+直是空的，也没有诊断线索。`shim/steam/steam_api_stub.c` 现在以安全降级方式
+回答常见的 `ISteamUGC` 查询，并逐槽记录日志。
+
+### 桥接做什么
+
+* `vt_ugc` 是新 vtable，覆盖推断的 `ISteamUGC` v015 布局（槽位序号按
+  Steamworks SDK 头声明顺序推断；未对真实客户端验证）。
+  `STEAMUGC_INTERFACE_VERSION015`（引擎实际请求的版本，子进程二进制字符串
+  已验证）与 `...021` 都映射到它。
+* 已回答槽位安全降级：`GetNumSubscribedItems`→0、`GetSubscribedItems`→0、
+  `GetItemState`→0（无/未安装）、`GetItemInstallInfo`/`GetItemDownloadInfo`
+  →false 且出参填 0、`GetItemTitle`/`GetItemMetadata`/`GetQueryUGCResult`
+  →0/NULL、`SubscribeItem`/`UnsubscribeItem`/`SetUserItemVote`→0、
+  `DownloadItem`→false、`CreateQueryUGCRequest`/`GetQueryUGCNumItems`→0、
+  `GetItemUpdateProgress`→0。未知槽保持零桩。
+* 每个已回答槽位通过 `gs_log_slot(2, slot, ...)`（tag `ugc`）记录一次，
+  真机运行可确认或修正推断的映射；日志行顺序揭示引擎真正调用的槽位。
+* 指针参数仅在既有 `gs_ptr_ok()` 判定为合理用户态指针时才写入，错误句柄
+  绝不会写坏调用方内存。
+
+### 行为与边界
+
+* 启动与非 UGC 路径不变：未知接口仍回落全零 `vt_default`；从不请求 UGC
+  接口的进程看不到任何差异。
+* 桥接是通用的：无应用名、无私有路径、无凭据。
+* 槽位序号是推断；逐槽日志是修正通道。真机验证（哪些槽触发、顺序如何）
+  按构建记录在私有 proof 日志。
+
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`

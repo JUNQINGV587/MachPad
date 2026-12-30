@@ -318,13 +318,17 @@ static int gs_ptr_ok(uintptr_t p)
  * looks like one. Names are deduped across the whole stub. */
 static int us_slot_seen[VT_SLOTS];
 static int rs_slot_seen[VT_SLOTS];
+static int ugc_slot_seen[VT_SLOTS];
 static char gs_seen_names[32][64];
 static int gs_seen_name_count;
 
 static void gs_log_slot(int table, int slot, uintptr_t a0, uintptr_t a1)
 {
-    int *seen = table == 0 ? us_slot_seen : rs_slot_seen;
-    const char *tag = table == 0 ? "userstats" : "remotestorage";
+    int *seen;
+    const char *tag;
+    if (table == 0) { seen = us_slot_seen; tag = "userstats"; }
+    else if (table == 1) { seen = rs_slot_seen; tag = "remotestorage"; }
+    else { seen = ugc_slot_seen; tag = "ugc"; }
     char buf[64];
     int n = 0;
     if (slot < 0 || slot >= VT_SLOTS || seen[slot]++) return;
@@ -503,6 +507,207 @@ static uint64_t rs_cloud_enabled_app(void *self)
     return (b && strcmp(b, "kvs") == 0) ? 1 : 0;
 }
 
+/* --- ISteamUGC slots (inferred v015 layout; see routing note above) ---
+ *
+ * The engine's child process requests STEAMUGC_INTERFACE_VERSION015 in the
+ * wild (string verified inside the child process binary); the older stub only mapped
+ * ...021 to the all-zero vt_default, so every workshop call returned 0 with no
+ * logging and the DLC/"Extra Content" UI stayed empty. vt_ugc answers the
+ * common queries with safe degradation: "no subscribed items, nothing to
+ * download, no query results" - the same offline posture the zero stub had,
+ * but now each answered slot logs once so a device run can confirm or correct
+ * the inferred slot mapping. Slot indices are INFERRED from the Steamworks
+ * v015 header declaration order (CreateQueryUGCRequest .. GetItemBanned);
+ * every handler calls gs_log_slot(2, slot, ...) first, so the log line order
+ * on device reveals the true mapping. Unknown slots keep the zero stub.
+ * Pointer arguments are only written through when gs_ptr_ok() says they look
+ * like plausible user-space pointers, so a bogus handle can never corrupt the
+ * caller's memory.
+ */
+#define UGC_MAX_QUERY_ITEMS 256 /* conservative; GetQueryUGCResult bounds-checks */
+
+static uint64_t ugc_create_query_request(void *self, uint64_t appid,
+                                         uint64_t match_type)
+{
+    gs_log_slot(2, 0, (uintptr_t)self, appid);
+    (void)match_type;
+    return 0; /* no query handle: no results, engine shows an empty list */
+}
+static uint64_t ugc_get_query_ugc_result(void *self, uint64_t handle,
+                                         uint64_t index, void *result)
+{
+    gs_log_slot(2, 1, (uintptr_t)self, handle);
+    (void)index;
+    (void)result;
+    return 0; /* query handle is always 0 (CreateQueryUGCRequest) */
+}
+static uint64_t ugc_release_query_ugc_request(void *self, uint64_t handle)
+{
+    gs_log_slot(2, 2, (uintptr_t)self, handle);
+    return 0;
+}
+static uint64_t ugc_get_query_ugc_num_items(void *self, uint64_t handle)
+{
+    gs_log_slot(2, 3, (uintptr_t)self, handle);
+    return 0; /* no query results */
+}
+static uint64_t ugc_get_query_ugc_preview_name(void *self, uint64_t handle,
+                                               uint64_t index, char *dest,
+                                               uint64_t dest_max)
+{
+    gs_log_slot(2, 4, (uintptr_t)self, handle);
+    (void)index;
+    if (dest && gs_ptr_ok((uintptr_t)dest) && dest_max > 0)
+        dest[0] = 0;
+    return 0;
+}
+static uint64_t ugc_get_query_ugc_short_description(void *self, uint64_t handle,
+                                                    uint64_t index, char *dest,
+                                                    uint64_t dest_max)
+{
+    gs_log_slot(2, 5, (uintptr_t)self, handle);
+    (void)index;
+    if (dest && gs_ptr_ok((uintptr_t)dest) && dest_max > 0)
+        dest[0] = 0;
+    return 0;
+}
+static uint64_t ugc_get_num_subscribed_items(void *self)
+{
+    gs_log_slot(2, 6, (uintptr_t)self, 0);
+    return 0; /* nothing subscribed offline */
+}
+static uint64_t ugc_get_subscribed_items(void *self, uint64_t *items,
+                                         uint64_t max_items)
+{
+    uint64_t i;
+    gs_log_slot(2, 7, (uintptr_t)self, 0);
+    if (items && gs_ptr_ok((uintptr_t)items))
+        for (i = 0; i < max_items && i < UGC_MAX_QUERY_ITEMS; i++)
+            items[i] = 0;
+    return 0; /* zero items returned */
+}
+static uint64_t ugc_get_item_state(void *self, uint64_t item)
+{
+    gs_log_slot(2, 8, (uintptr_t)self, item);
+    return 0; /* k EWorkshopItemStateNone: not installed / unknown */
+}
+static uint64_t ugc_get_item_install_info(void *self, uint64_t item,
+                                          uint64_t *size_on_disk,
+                                          char *folder, uint64_t folder_max)
+{
+    gs_log_slot(2, 9, (uintptr_t)self, item);
+    if (size_on_disk && gs_ptr_ok((uintptr_t)size_on_disk))
+        *size_on_disk = 0;
+    if (folder && gs_ptr_ok((uintptr_t)folder) && folder_max > 0)
+        folder[0] = 0;
+    return 0; /* false: nothing installed */
+}
+static uint64_t ugc_get_item_download_info(void *self, uint64_t item,
+                                           uint64_t *bytes_downloaded,
+                                           uint64_t *bytes_total,
+                                           uint64_t *downloaded)
+{
+    gs_log_slot(2, 10, (uintptr_t)self, item);
+    if (bytes_downloaded && gs_ptr_ok((uintptr_t)bytes_downloaded))
+        *bytes_downloaded = 0;
+    if (bytes_total && gs_ptr_ok((uintptr_t)bytes_total))
+        *bytes_total = 0;
+    if (downloaded && gs_ptr_ok((uintptr_t)downloaded))
+        *downloaded = 0;
+    return 0; /* false: nothing downloading */
+}
+static uint64_t ugc_get_item_tags(void *self, uint64_t item, char *dest,
+                                  uint64_t dest_max)
+{
+    gs_log_slot(2, 11, (uintptr_t)self, item);
+    if (dest && gs_ptr_ok((uintptr_t)dest) && dest_max > 0)
+        dest[0] = 0;
+    return 0;
+}
+static uint64_t ugc_get_item_title(void *self, uint64_t item, char *dest,
+                                   uint64_t dest_max)
+{
+    gs_log_slot(2, 12, (uintptr_t)self, item);
+    if (dest && gs_ptr_ok((uintptr_t)dest) && dest_max > 0)
+        dest[0] = 0;
+    return 0; /* no title */
+}
+static uint64_t ugc_get_item_metadata(void *self, uint64_t item, void *metadata)
+{
+    gs_log_slot(2, 13, (uintptr_t)self, item);
+    (void)metadata;
+    return 0;
+}
+static uint64_t ugc_get_item_url(void *self, uint64_t item, char *dest,
+                                 uint64_t dest_max)
+{
+    gs_log_slot(2, 14, (uintptr_t)self, item);
+    if (dest && gs_ptr_ok((uintptr_t)dest) && dest_max > 0)
+        dest[0] = 0;
+    return 0;
+}
+static uint64_t ugc_get_item_owner_steam_id(void *self, uint64_t item)
+{
+    gs_log_slot(2, 15, (uintptr_t)self, item);
+    return 0;
+}
+static uint64_t ugc_get_item_time_created(void *self, uint64_t item)
+{
+    gs_log_slot(2, 16, (uintptr_t)self, item);
+    return 0;
+}
+static uint64_t ugc_get_item_time_updated(void *self, uint64_t item)
+{
+    gs_log_slot(2, 17, (uintptr_t)self, item);
+    return 0;
+}
+static uint64_t ugc_get_item_time_added_to_user_files(void *self, uint64_t item)
+{
+    gs_log_slot(2, 18, (uintptr_t)self, item);
+    return 0;
+}
+static uint64_t ugc_get_item_voting_status(void *self, uint64_t item)
+{
+    gs_log_slot(2, 19, (uintptr_t)self, item);
+    return 0; /* no vote data */
+}
+static uint64_t ugc_get_item_update_progress(void *self, uint64_t item)
+{
+    gs_log_slot(2, 20, (uintptr_t)self, item);
+    return 0; /* k_EItemUpdateProgress_INVALID */
+}
+static uint64_t ugc_subscribe_item(void *self, uint64_t item)
+{
+    gs_log_slot(2, 21, (uintptr_t)self, item);
+    return 0; /* cannot subscribe offline; no callback fires */
+}
+static uint64_t ugc_unsubscribe_item(void *self, uint64_t item)
+{
+    gs_log_slot(2, 22, (uintptr_t)self, item);
+    return 0;
+}
+static uint64_t ugc_set_user_item_vote(void *self, uint64_t item, uint64_t vote)
+{
+    gs_log_slot(2, 23, (uintptr_t)self, item);
+    (void)vote;
+    return 0;
+}
+static uint64_t ugc_get_user_item_vote(void *self, uint64_t item,
+                                       uint64_t *vote)
+{
+    gs_log_slot(2, 24, (uintptr_t)self, item);
+    if (vote && gs_ptr_ok((uintptr_t)vote))
+        *vote = 0;
+    return 0; /* false: no vote recorded */
+}
+static uint64_t ugc_download_item(void *self, uint64_t item,
+                                  uint64_t high_priority)
+{
+    gs_log_slot(2, 25, (uintptr_t)self, item);
+    (void)high_priority;
+    return 0; /* false: no download possible offline */
+}
+
 /* Non-const vtables, filled by the constructor below. */
 static uintptr_t vt_default[VT_SLOTS];
 static uintptr_t vt_user[VT_SLOTS];
@@ -512,6 +717,7 @@ static uintptr_t vt_apps[VT_SLOTS];
 static uintptr_t vt_input[VT_SLOTS];
 static uintptr_t vt_userstats[VT_SLOTS];
 static uintptr_t vt_remotestorage[VT_SLOTS];
+static uintptr_t vt_ugc[VT_SLOTS];
 
 __attribute__((constructor))
 static void steam_stub_init(void)
@@ -526,6 +732,7 @@ static void steam_stub_init(void)
         vt_input[i] = (uintptr_t)zero_stub;
         vt_userstats[i] = (uintptr_t)zero_stub;
         vt_remotestorage[i] = (uintptr_t)zero_stub;
+        vt_ugc[i] = (uintptr_t)zero_stub;
     }
     /* SteamUser023: 1=BLoggedOn, 2=GetSteamID, 3=GetPlayerSteamLevel */
     vt_user[1] = (uintptr_t)user_blogged_on;
@@ -600,6 +807,35 @@ static void steam_stub_init(void)
     vt_remotestorage[6] = (uintptr_t)rs_get_file_size;
     vt_remotestorage[9] = (uintptr_t)rs_cloud_enabled_account;
     vt_remotestorage[10] = (uintptr_t)rs_cloud_enabled_app;
+    /* ISteamUGC (inferred v015 layout; every slot logs so device runs can
+     * confirm/correct the mapping). 015 is the version the engine actually
+     * requests; 021 is mapped to the same table for newer builds. */
+    vt_ugc[0] = (uintptr_t)ugc_create_query_request;
+    vt_ugc[1] = (uintptr_t)ugc_get_query_ugc_result;
+    vt_ugc[2] = (uintptr_t)ugc_release_query_ugc_request;
+    vt_ugc[3] = (uintptr_t)ugc_get_query_ugc_num_items;
+    vt_ugc[4] = (uintptr_t)ugc_get_query_ugc_preview_name;
+    vt_ugc[5] = (uintptr_t)ugc_get_query_ugc_short_description;
+    vt_ugc[6] = (uintptr_t)ugc_get_num_subscribed_items;
+    vt_ugc[7] = (uintptr_t)ugc_get_subscribed_items;
+    vt_ugc[8] = (uintptr_t)ugc_get_item_state;
+    vt_ugc[9] = (uintptr_t)ugc_get_item_install_info;
+    vt_ugc[10] = (uintptr_t)ugc_get_item_download_info;
+    vt_ugc[11] = (uintptr_t)ugc_get_item_tags;
+    vt_ugc[12] = (uintptr_t)ugc_get_item_title;
+    vt_ugc[13] = (uintptr_t)ugc_get_item_metadata;
+    vt_ugc[14] = (uintptr_t)ugc_get_item_url;
+    vt_ugc[15] = (uintptr_t)ugc_get_item_owner_steam_id;
+    vt_ugc[16] = (uintptr_t)ugc_get_item_time_created;
+    vt_ugc[17] = (uintptr_t)ugc_get_item_time_updated;
+    vt_ugc[18] = (uintptr_t)ugc_get_item_time_added_to_user_files;
+    vt_ugc[19] = (uintptr_t)ugc_get_item_voting_status;
+    vt_ugc[20] = (uintptr_t)ugc_get_item_update_progress;
+    vt_ugc[21] = (uintptr_t)ugc_subscribe_item;
+    vt_ugc[22] = (uintptr_t)ugc_unsubscribe_item;
+    vt_ugc[23] = (uintptr_t)ugc_set_user_item_vote;
+    vt_ugc[24] = (uintptr_t)ugc_get_user_item_vote;
+    vt_ugc[25] = (uintptr_t)ugc_download_item;
     fprintf(stderr, "SHIM steam: stub loaded (offline)\n");
 }
 
@@ -616,7 +852,10 @@ static const struct steam_iface steam_ifaces[] = {
     { "SteamFriends017", vt_friends },
     { "SteamUtils010", vt_utils },
     { "STEAMAPPS_INTERFACE_VERSION008", vt_apps },
-    { "STEAMUGC_INTERFACE_VERSION021", vt_default },
+    /* The engine in the wild requests 015 (string verified in the child
+     * process binary); 021 is mapped for newer builds. Both share vt_ugc. */
+    { "STEAMUGC_INTERFACE_VERSION015", vt_ugc },
+    { "STEAMUGC_INTERFACE_VERSION021", vt_ugc },
     { "SteamInput006", vt_input },
     { "SteamController008", vt_ctrl },
     /* The engine in the wild requests 012 (string verified in the game binary);
