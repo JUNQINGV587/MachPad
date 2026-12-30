@@ -66,6 +66,10 @@ bash examples/probe-linux/build.sh
 - On Linux `xtool launch` fails (no DDI support); use `pymobiledevice3 developer dvt`.
 - Using the Xcode SDKs outside macOS/Apple hardware is a grey area under Apple's license terms. Use your own devices and copies only; don't redistribute IPAs.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Public content (docs, code, commits, issues, PRs) must stay app-agnostic: keep app-specific names, notes, logs, screenshots and archives out of the repository, and make sure the tree builds from a clean clone.
+
 ## Credits & license
 
 MIT. Upstream: [zorrobyte/macos-on-ios-public](https://github.com/zorrobyte/macos-on-ios-public), Copyright (c) 2026 Ross Fisher (commit `c2562a33`, preserved in this repository's history). MachPad is not affiliated with or endorsed by Apple, Valve, CD PROJEKT or Sony.
