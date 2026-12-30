@@ -362,6 +362,49 @@ wipes the data container, and never touches undeclared paths. Cleanup runs on
 success and on failure; a cleanup error is reported but never masks the
 verdict.
 
+## 9. Audio bridge for macOS apps
+
+macOS apps play sound through an audio graph (AUGraph/AudioUnit) and enumerate
+devices through the CoreAudio HAL. Neither path exists in the same form on iOS:
+the macOS output units (`auou/def`, `auou/genr`) have no iOS counterpart, so
+opening them fails, and the system audio XPC services retry in the background,
+flooding the log. Three generic override layers bridge the gap. The converter
+picks them up automatically by library name (`shim/overrides/<Name>.m`), so no
+extra link flags or manual build steps are needed.
+
+### What the overrides do
+
+- `CoreAudio.m` — presents one fake built-in output device on the CoreAudio HAL
+  (the `AudioObjectGetPropertyData*` / `AudioObjectSetPropertyData` surface):
+  device and stream enumeration, sample rate (48 kHz, float32 stereo) and
+  channel-layout queries all resolve, so apps that probe devices first find a
+  plausible output instead of failing.
+- `AudioToolbox.m` and `AudioUnit.m` — rewrite AUGraph/AudioUnit output units to
+  the iOS RemoteIO unit (`auou/rioc`), swallow `CurrentDevice` property sets
+  (the fake device answers them), and activate `AVAudioSession` with the
+  Playback category before the graph starts. `AVAudioSession` is reached via
+  `dlopen` + `objc_msgSend`, so the shims add no new link dependencies.
+- Audio file and queue playback (`AudioFile`, `AudioQueue`) is untouched and
+  keeps using the real system libraries.
+
+Both override directories (`shim/overrides/` and `tools-linux/shim/overrides/`)
+carry byte-identical copies, mirroring the rest of the shim tree. `AudioUnit`
+follows the existing re-export rule to `AudioToolbox` (section 4); each audio
+override compiles into its own `libShim_<Name>.dylib` like every other
+override.
+
+### Boundaries
+
+- Audio only: these overrides never touch signing, accounts, provisioning or
+  the bundle id.
+- No app-specific names, private paths or credentials appear in the sources or
+  here; everything is described in terms of generic macOS/iOS audio APIs.
+- Logging is capped: per-call shim logs stop after a fixed number of lines, and
+  render-callback statistics are reported only at fixed checkpoints.
+- Audible playback on a real device is a separate verification step: this
+  section documents the bridge at source level; output must still be confirmed
+  on a device before any app that depends on it is considered working.
+
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`

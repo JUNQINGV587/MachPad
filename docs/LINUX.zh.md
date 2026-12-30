@@ -321,6 +321,42 @@ python3 tools-linux/device_verify.py run \
 容器、绝不触碰未声明的路径。清理在成功与失败时都会运行；清理错误会被记录，
 但绝不会掩盖结论。
 
+## 9. 音频桥接（macOS 应用）
+
+macOS 应用通过音频图（AUGraph/AudioUnit）发声、通过 CoreAudio HAL 枚举设备。
+这两条路径在 iOS 上都没有同形对应物：macOS 输出单元（`auou/def`、`auou/genr`）
+在 iOS 上没有对应组件，打开即失败，系统音频 XPC 服务还会在后台不断重试、刷屏
+日志。三层通用覆盖层补上这个缺口。转换器按库名自动加载
+（`shim/overrides/<Name>.m`），无需额外链接参数或手工编译步骤。
+
+### 覆盖层做什么
+
+- `CoreAudio.m` —— 在 CoreAudio HAL 上呈现一个假的内置输出设备
+  （`AudioObjectGetPropertyData*` / `AudioObjectSetPropertyData` 接口面）：
+  设备与流枚举、采样率（48 kHz、float32 立体声）与声道布局查询全部有应答，
+  先探测设备的应用能找到一个可信的输出，而不是直接失败。
+- `AudioToolbox.m` 与 `AudioUnit.m` —— 把 AUGraph/AudioUnit 输出单元改写为
+  iOS RemoteIO 单元（`auou/rioc`），吞掉 `CurrentDevice` 属性设置（由假设备
+  应答），并在音频图启动前以 Playback 类别激活 `AVAudioSession`。
+  `AVAudioSession` 通过 `dlopen` + `objc_msgSend` 触达，因此 shim 不新增
+  链接依赖。
+- 音频文件与队列播放（`AudioFile`、`AudioQueue`）不受影响，仍走真实系统库。
+
+两个覆盖目录（`shim/overrides/` 与 `tools-linux/shim/overrides/`）持有逐字节
+一致的副本，与 shim 树其余部分保持同步。`AudioUnit` 沿用既有的
+`AudioUnit → AudioToolbox` 重导出规则（第 4 节）；每个音频覆盖层与所有其它
+覆盖层一样，编译进各自的 `libShim_<Name>.dylib`。
+
+### 边界
+
+- 只做音频：这些覆盖层绝不触碰签名、账户、provisioning 或 bundle id。
+- 源码与此文档不含任何应用专用名称、私有路径或凭据；全部以通用
+  macOS/iOS 音频 API 表述。
+- 日志有上限：每次调用的 shim 日志在固定行数后停止，渲染回调统计只在固定
+  检查点输出。
+- 真机发声是单独的验证步骤：本节描述的是源码层面的桥接；依赖它的应用在
+  视为可用之前，仍需在真机上确认实际出声。
+
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`
