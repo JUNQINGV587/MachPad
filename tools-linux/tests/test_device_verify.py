@@ -791,6 +791,45 @@ class DeviceVerifyTest(unittest.TestCase):
         t.dispose()
         self.assertFalse(os.path.isdir(askpass_dir))
 
+    def test_scp_calls_get_askpass_env(self):
+        # regression: scp upload/download must receive the same SSH_ASKPASS
+        # env as ssh.  Without env=, scp falls back to a terminal password
+        # prompt and fails with Permission denied even though ssh works.
+        pwfile = os.path.join(self.tmp.name, "pw.txt")
+        with open(pwfile, "w", encoding="utf-8") as f:
+            f.write("TOPSECRET-VALUE\n")
+        recorded = []
+
+        def runner(argv, env=None, timeout=None):
+            recorded.append((list(argv), env))
+            return dv.ExecResult(0, "ok\n", "")
+
+        t = dv.SshTransport({"host": "h", "user": "u", "password_file": pwfile},
+                            ["pmd3"], runner=runner)
+        local_src = os.path.join(self.tmp.name, "hook.txt")
+        with open(local_src, "w", encoding="utf-8") as f:
+            f.write("tap 10 20\n")
+        dest = os.path.join(self.tmp.name, "fetched", "log.txt")
+
+        t.resolve_in(local_src)           # upload: ssh mkdir + scp upload
+        t.fetch("/remote/log.txt", dest)  # download: scp download
+
+        scp_calls = [(a, e) for a, e in recorded if a and a[0] == "scp"]
+        self.assertEqual(len(scp_calls), 2,
+                         "expected one upload and one download scp call")
+        for argv, env in scp_calls:
+            self.assertIsNotNone(env, "scp call must receive the askpass env")
+            self.assertEqual(env["SSH_ASKPASS_REQUIRE"], "force")
+            self.assertEqual(env["DV_VERIFY_ASKPASS_FILE"], pwfile)
+            self.assertTrue(os.path.isfile(env["SSH_ASKPASS"]))
+            self.assertTrue(os.access(env["SSH_ASKPASS"], os.X_OK))
+            # the password value and the password file path never leak onto
+            # the scp command line
+            joined = " ".join(argv)
+            self.assertNotIn("TOPSECRET-VALUE", joined)
+            self.assertNotIn(pwfile, joined)
+        t.dispose()
+
     def test_ssh_missing_identity_file_rejected(self):
         with self.assertRaises(dv.ScenarioError):
             dv.SshTransport(

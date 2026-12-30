@@ -337,7 +337,7 @@ class SshTransport:
         self._ensure_scratch()
         remote = self._scratch_path(os.path.basename(local_path))
         r = self.runner(self.scp_argv(local_path, f"{self.target}:{remote}"),
-                        timeout=120)
+                        env=self._env(), timeout=120)
         if not r.ok:
             raise TransportMissing(
                 f"scp upload of {os.path.basename(local_path)} failed "
@@ -352,7 +352,7 @@ class SshTransport:
     def fetch(self, remote_path, dest_local):
         os.makedirs(os.path.dirname(os.path.abspath(dest_local)), exist_ok=True)
         r = self.runner(self.scp_argv(f"{self.target}:{remote_path}", dest_local),
-                        timeout=300)
+                        env=self._env(), timeout=300)
         if not r.ok:
             raise TransportMissing(
                 f"scp download of {remote_path} failed "
