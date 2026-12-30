@@ -790,6 +790,44 @@ name、reason 与 `callStackSymbols`（最多 32 帧）记录到 stderr 与同�
 * 槽位序号是推断；逐槽日志是修正通道。真机验证（哪些槽触发、顺序如何）
   按构建记录在私有 proof 日志。
 
+## 19. 能力与内存日志真实性
+
+shim 通过日志行向应用上报设备能力与内存，这些日志必须说真话。两类行：
+
+* **真实探针**记录调用方实际收到的值。`supportsFamily` 与
+  `supportsTextureSampleCount` 查询真实 Metal 设备
+  （`[d supportsFamily:]` / `supportsTextureSampleCount:`）并原样记录该值。
+  `SHIM Metal featureSet yes:` 汇总行在钩子安装后通过被钩取的方法查询生成，
+  列出的正是调用方看到的值。
+* **刻意覆盖**必须显式标注。macOS 家族特性集（`fs >= 10000`）在 iOS 上不存在；
+  引擎在设备能力检测时会询问它们。`shim/overrides/Metal.m` 对该家族强制返回
+  YES，让应用把 GPU 当作 macOS 级处理。强制分支的日志写作
+  `override: force YES (macOS family; iOS GPU lacks it natively)`——绝不
+  引用底层的 0 再附带自相矛盾的 "reporting 1"。强制分支照旧返回 YES；只有
+  日志文本变了，渲染行为不变。
+
+内存上报遵循同一规则。设置 `SHIMReportedMemoryGB`
+（`convert_app.py --report-memory-gb`）时覆盖生效，每条携带被覆盖值的日志都写
+`override` 并并排打印真实值：
+
+* `SHIM sysctl hw.memsize override: reporting N GB (real M GB)`（及 mib 形式）
+  —— `libSystem.m` 拦截 `hw.memsize` / `hw.physmem` 的 `sysctlbyname` /
+  `sysctl`。
+* `SHIM reporting N GB of RAM override: NSProcessInfo physicalMemory forced via
+  SHIMReportedMemoryGB` —— `AppKit_RuntimeHooks.m` 替换
+  `-[NSProcessInfo physicalMemory]`。
+
+没有 plist 键就没有覆盖：真实 sysctl 值原样通过，不记覆盖行。`SHIM STATS`
+行从不是覆盖：`mem` 是 `task_info(TASK_VM_INFO).phys_footprint`，`avail` 是
+`os_proc_available_memory()`——都是运行中进程的真实测量。
+
+所有能力/内存行都走 `SHIMLog`（默认关；`Documents/shim_debug.txt` 开启），
+即仓库统一的日志规则。静态守卫在 `tools-linux/tests/test_log_truth.py`：日志
+文本与实际返回值一致、覆盖显式标注、真实查询支撑日志值、双镜像字节一致、无
+应用专有内容泄漏。
+
+真机验证（哪些行出现、覆盖标注在位、汇总与逐调用行一致）按构建记录在私有
+proof 日志。
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`

@@ -1095,8 +1095,9 @@ EXPORT int sysctlbyname(const char *name, void *old, size_t *oldlen, void *newp,
     int r = real(name, old, oldlen, newp, newlen);
     if (r == 0 && name && ShimReportedMemory() && (!strcmp(name, "hw.memsize") || !strcmp(name, "hw.physmem"))
         && old && oldlen && *oldlen >= sizeof(uint64_t)) {
+        uint64_t realV = *(uint64_t *)old;
         *(uint64_t *)old = ShimReportedMemory();
-        SHIMLog(@"SHIM sysctl %s -> %.0f GB", name, ShimReportedMemory() / 1073741824.0);
+        SHIMLog(@"SHIM sysctl %s override: reporting %.0f GB (real %.0f GB)", name, ShimReportedMemory() / 1073741824.0, realV / 1073741824.0);
     }
     return r;
 }
@@ -1104,8 +1105,9 @@ EXPORT int sysctl(int *mib, u_int n, void *old, size_t *oldlen, void *newp, size
     REAL(int, "sysctl", int *, u_int, void *, size_t *, void *, size_t);
     int r = real(mib, n, old, oldlen, newp, newlen);
     if (r == 0 && n >= 2 && mib[0] == CTL_HW && mib[1] == HW_MEMSIZE && ShimReportedMemory() && old && oldlen && *oldlen >= 8) {
+        uint64_t realV = *(uint64_t *)old;
         *(uint64_t *)old = ShimReportedMemory();
-        SHIMLog(@"SHIM sysctl hw.memsize (mib) -> %.0f GB", ShimReportedMemory() / 1073741824.0);
+        SHIMLog(@"SHIM sysctl hw.memsize (mib) override: reporting %.0f GB (real %.0f GB)", ShimReportedMemory() / 1073741824.0, realV / 1073741824.0);
     }
     return r;
 }

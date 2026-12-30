@@ -954,6 +954,51 @@ no diagnostic trail. `shim/steam/steam_api_stub.c` now answers the common
   On-device verification (which slots fire, in what order) is recorded per
   build in the private proof log.
 
+## 19. Capability & memory log truthfulness
+
+The shim reports device capabilities and memory to the app through log lines
+that must say what is actually true. Two classes of lines exist:
+
+* **Truthful probes** log the value the caller receives. `supportsFamily` and
+  `supportsTextureSampleCount` query the real Metal device
+  (`[d supportsFamily:]` / `supportsTextureSampleCount:`) and log that value
+  unchanged. The `SHIM Metal featureSet yes:` summary is built by querying the
+  hooked methods after installation, so it lists exactly what callers see.
+* **Deliberate overrides** are labelled. The macOS-family feature sets
+  (`fs >= 10000`) do not exist on iOS; the engine asks for them during device
+  capability detection. `shim/overrides/Metal.m` forces YES for that family so
+  the app treats the GPU as macOS-class. The log line for a forced answer reads
+  `override: force YES (macOS family; iOS GPU lacks it natively)` — it never
+  quotes the underlying 0 with a contradictory "reporting 1" claim. The forced
+  branch returns YES exactly as before; only the logged text changed, so the
+  rendering behaviour is identical.
+
+Memory reporting follows the same rule. When `SHIMReportedMemoryGB` is set
+(`convert_app.py --report-memory-gb`), the override is active and every line
+that carries the overridden value says `override` and prints the real value
+beside it:
+
+* `SHIM sysctl hw.memsize override: reporting N GB (real M GB)` (and the mib
+  form) — `libSystem.m` intercepts `sysctlbyname` / `sysctl` for
+  `hw.memsize` / `hw.physmem`.
+* `SHIM reporting N GB of RAM override: NSProcessInfo physicalMemory forced via
+  SHIMReportedMemoryGB` — `AppKit_RuntimeHooks.m` swaps
+  `-[NSProcessInfo physicalMemory]`.
+
+Without the plist key there is no override: the real sysctl value passes
+through and no override line is logged. The `SHIM STATS` line is never an
+override: `mem` is `task_info(TASK_VM_INFO).phys_footprint` and `avail` is
+`os_proc_available_memory()` — both real measurements of the running process.
+
+All capability/memory lines go through `SHIMLog` (off by default; on with
+`Documents/shim_debug.txt`), the repo-wide logging rule. Static guards live in
+`tools-linux/tests/test_log_truth.py`: log text matches the returned value,
+overrides are labelled, real queries back the logged values, both override
+trees stay byte-identical, and no app-specific content leaks in.
+
+On-device verification (which lines appear, override labels present, summary
+consistent with the per-call lines) is recorded per build in the private proof
+log.
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`

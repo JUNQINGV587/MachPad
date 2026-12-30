@@ -451,7 +451,7 @@ __attribute__((constructor)) static void ShimMemoryInit(void) {
     if (!gb) return;
     gReportedMemory = (unsigned long long)(gb.doubleValue * 1073741824.0);
     method_setImplementation(class_getInstanceMethod(NSProcessInfo.class, @selector(physicalMemory)), (IMP)ShimPhysicalMemory);
-    SHIMLog(@"SHIM reporting %.0f GB of RAM", gb.doubleValue);
+    SHIMLog(@"SHIM reporting %.0f GB of RAM override: NSProcessInfo physicalMemory forced via SHIMReportedMemoryGB", gb.doubleValue);
 }
 
 // MARK: run-loop modes. On macOS, AppKit's modes (NSEventTrackingRunLoopMode, NSModalPanelRunLoopMode)
