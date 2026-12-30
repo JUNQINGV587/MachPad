@@ -327,6 +327,22 @@ def analyze_gaps(machos):
     return idx, ios_names, missing, foreign, needs_shim, kinds, table, target_of, system_libs, deps
 
 
+def gap_for_lib(missing, foreign, name):
+    """Union of the gap symbols recorded for one library across every install
+    path its consumers list. The framework path a binary records need not use
+    the same version folder as the canonical synthesized path (e.g. Versions/C
+    vs Versions/A), so an exact-path lookup can silently drop the whole gap;
+    match by library name instead."""
+    m, f = set(), set()
+    for k, v in missing.items():
+        if lib_name(k) == name:
+            m |= v
+    for k, v in foreign.items():
+        if lib_name(k) == name:
+            f |= v
+    return m, f
+
+
 def reexport_flags(target, foreign_set, frameworks_dir):
     """The -reexport link flags for one shim (extracted verbatim from main()'s
     authoritative line; rebuild-shim reuses it, never a second copy).
@@ -788,11 +804,18 @@ def _step_gap(ctx, a, dry):
             raise RebuildFail(f"--mac-app {a.mac_app}: no Mach-O files found")
         print(f"gap source: macOS app {a.mac_app} ({len(machos)} Mach-O) — same analysis as full conversion")
         _, _, missing, foreign, _, kinds, _, _, _, _ = analyze_gaps(machos)
-        missing_p, foreign_p = missing.get(p, set()), foreign.get(p, set())
+        # Match the gap by library name: the install path recorded in a binary's
+        # dependent list need not use the same version folder as the canonical
+        # path p above (e.g. Versions/C vs Versions/A); an exact-path lookup
+        # would silently report "no gap" and build overrides only.
+        missing_p, foreign_p = gap_for_lib(missing, foreign, name)
         if not missing_p and not foreign_p:
             print(f"note: no gap recorded for {name} in --mac-app; building anyway (overrides only)")
     else:
         print(f"gap source: converted IPA {a.ipa} — symbols bound to {_shim_lib(name)}.dylib")
+        print("note: the --ipa scan sees only the symbols the converted binaries bind to the "
+              "shim dylib, which can understate the full conversion's gap surface; pass "
+              "--mac-app <path.app> for the same gap analysis the full conversion runs")
         tmpdir = os.path.join(ctx["out"], "tmp")
         if not dry:
             os.makedirs(tmpdir, exist_ok=True)

@@ -116,7 +116,22 @@ The pipeline:
 7. **IPA** — zip `Payload/<App>.app` into `<out>.ipa` (unsigned). Before packing, the converter turns the
    Mac `.icns` (`CFBundleIconFile` / `CFBundleIconName`) into PNGs at the bundle root and writes
    `CFBundleIcons` / `CFBundleIcons~ipad` (needs Pillow in the converter's Python; without it the app still
-   installs, with a blank icon). `xtool install` signs and installs it.
+  installs, with a blank icon). `xtool install` signs and installs it.
+
+Rebuilding one shim into a known-good IPA is a subcommand of the same script:
+
+```bash
+python3 tools-linux/convert_app.py rebuild-shim <Name> --ipa <known-good.ipa> [--mac-app <path.app>] ...
+```
+
+The gap step has two sources. `--mac-app <path.app>` runs the same gap analysis as the full
+conversion (every Mach-O in the .app), and gap symbols are matched to the shim by library name:
+the install path a binary records for a framework need not use the same version folder as the
+canonical one (e.g. `Versions/C` vs `Versions/A`), and an exact-path lookup would silently drop
+the whole gap. `--ipa` alone scans only the symbols the converted binaries bind to the shim
+dylib, which can understate the full conversion's gap surface; use `--mac-app` whenever the
+shim's exported class surface must match the full conversion. The pre-sign gate rejects a
+rebuilt dylib that lost objc classes relative to the known-good package.
 
 ## 5. Build & run the probe (no Mac, from scratch)
 

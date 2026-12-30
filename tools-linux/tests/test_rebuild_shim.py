@@ -230,6 +230,27 @@ def test_skip_gate_requires_reason():
         record(name, "FAIL", f"exit {r.returncode}, out: {out[-400:]}")
 
 
+def test_gap_for_lib_version_folder():
+    name = "gap-for-lib-version-folder"
+    code = (
+        "import importlib.util, sys;"
+        "spec = importlib.util.spec_from_file_location('ca', " + repr(CONVERT_APP) + ");"
+        "mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod);"
+        "missing = {'/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit': "
+        "{'_OBJC_CLASS_$_NSBox', '_NSRectFill'}};"
+        "foreign = {'/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit': "
+        "{'/System/Library/Frameworks/UIKit.framework/UIKit'}};"
+        "m, f = mod.gap_for_lib(missing, foreign, 'AppKit');"
+        "sys.exit(0 if m == {'_OBJC_CLASS_$_NSBox', '_NSRectFill'} and "
+        "f == {'/System/Library/Frameworks/UIKit.framework/UIKit'} else 1)"
+    )
+    r = run([PYTHON, "-c", code])
+    if r.returncode == 0:
+        record(name, "PASS", "Versions/C-keyed gap found via lib-name lookup (a Versions/A exact-path lookup misses it)")
+    else:
+        record(name, "FAIL", f"exit {r.returncode}: {(r.stderr or r.stdout)[-300:]}")
+
+
 def main():
     test_help_lists_subcommand()
     test_positional_form_still_parses()
@@ -237,6 +258,7 @@ def main():
     test_mini_shape()
     test_dry_run()
     test_skip_gate_requires_reason()
+    test_gap_for_lib_version_folder()
     failed = [n for n, s, _ in results if s == "FAIL"]
     skipped = [n for n, s, _ in results if s == "SKIP"]
     print(f"\n{len(results) - len(failed) - len(skipped)} passed, {len(failed)} failed, {len(skipped)} skipped")

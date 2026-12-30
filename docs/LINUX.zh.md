@@ -113,6 +113,18 @@ python3 tools-linux/convert_app.py /path/My.app out/My-ios.app com.example.my --
    会把 Mac 的 `.icns`（`CFBundleIconFile` / `CFBundleIconName`）转成 15 张 PNG 放到 bundle 根目录，并写
    `CFBundleIcons` / `CFBundleIcons~ipad`（转换器所用 Python 需有 Pillow；没有也能装，但图标是空白）。
 
+重建单个 shim 到已知良好 IPA 是同一脚本的子命令：
+
+```bash
+python3 tools-linux/convert_app.py rebuild-shim <Name> --ipa <known-good.ipa> [--mac-app <path.app>] ...
+```
+
+gap 步骤有两个来源。`--mac-app <path.app>` 跑与完整转换相同的 gap 分析（.app 内全部 Mach-O），
+gap 符号按库名匹配到 shim：二进制为 framework 记录的安装路径未必使用与规范路径相同的版本目录
+（如 `Versions/C` 与 `Versions/A`），按精确路径查找会静默丢掉整个 gap。只给 `--ipa` 时仅扫描
+转换后二进制绑定到 shim dylib 的符号，可能少于完整转换的 gap 面；shim 导出的类集合必须与完整
+转换一致时用 `--mac-app`。签名前 gate 会拒绝相对已知良好包丢失 objc 类的重建 dylib。
+
 ## 5. 从零构建并运行探针
 
 ```bash
