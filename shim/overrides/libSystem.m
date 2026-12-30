@@ -1023,27 +1023,52 @@ EXPORT int rename(const char *a, const char *b) {
 // redirected as usual.
 static int ShimDyldInitDone;
 __attribute__((constructor)) static void ShimMarkDyldInitDone(void) { ShimDyldInitDone = 1; }
+// Re-entrancy guard: the redirect chain itself loads libraries (RealLibc, dispatch_once, ...),
+// so a Redirect() call can land back here. While inside the loader the path is passed through
+// untouched instead of recursing.
+static _Thread_local int tInLoader;
+// The real loader is resolved with dlsym(RTLD_NEXT, ...) -- RealLibc() would call dlopen() and
+// re-enter this interpose. RTLD_NEXT skips the shim's own entry; if it fails, fall back to the
+// system library handle (whose dlopen is not interposed for the system path).
+static void *(*ShimNextDlopen)(const char *, int);
+static int (*ShimNextDlopenPreflight)(const char *);
 static void *ShimRealDlopen(const char *path, int flags) {
-    static void *(*real)(const char *, int);
-    if (!real) real = (void *(*)(const char *, int))RealLibc("dlopen");
-    return real ? real(path, flags) : NULL;
+    if (!ShimNextDlopen) {
+        ShimNextDlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+        if (!ShimNextDlopen) {
+            void *h = RealLibc("dlopen") ? dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY) : NULL;
+            if (h) ShimNextDlopen = (void *(*)(const char *, int))dlsym(h, "dlopen");
+        }
+    }
+    return ShimNextDlopen ? ShimNextDlopen(path, flags) : NULL;
 }
 static int ShimRealDlopenPreflight(const char *path) {
-    static int (*real)(const char *);
-    if (!real) real = (int (*)(const char *))RealLibc("dlopen_preflight");
-    return real ? real(path) : 0;
+    if (!ShimNextDlopenPreflight) {
+        ShimNextDlopenPreflight = (int (*)(const char *))dlsym(RTLD_NEXT, "dlopen_preflight");
+        if (!ShimNextDlopenPreflight) {
+            void *h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
+            if (h) ShimNextDlopenPreflight = (int (*)(const char *))dlsym(h, "dlopen_preflight");
+        }
+    }
+    return ShimNextDlopenPreflight ? ShimNextDlopenPreflight(path) : 0;
 }
 static void *ShimDlopen(const char *path, int flags) {
-    if (!ShimDyldInitDone || !path || !*path) return ShimRealDlopen(path, flags);
+    if (tInLoader || !ShimDyldInitDone || !path || !*path) return ShimRealDlopen(path, flags);
+    tInLoader = 1;
     static _Thread_local char buf[PATH_MAX];
     const char *p = Redirect(path, buf, sizeof buf);
-    return ShimRealDlopen(p, flags);
+    void *r = ShimRealDlopen(p, flags);
+    tInLoader = 0;
+    return r;
 }
 static int ShimDlopenPreflight(const char *path) {
-    if (!ShimDyldInitDone || !path || !*path) return ShimRealDlopenPreflight(path);
+    if (tInLoader || !ShimDyldInitDone || !path || !*path) return ShimRealDlopenPreflight(path);
+    tInLoader = 1;
     static _Thread_local char buf[PATH_MAX];
     const char *p = Redirect(path, buf, sizeof buf);
-    return ShimRealDlopenPreflight(p);
+    int r = ShimRealDlopenPreflight(p);
+    tInLoader = 0;
+    return r;
 }
 
 EXPORT char *shim_realpath(const char *path, char *out) __asm__("_realpath$DARWIN_EXTSN");
