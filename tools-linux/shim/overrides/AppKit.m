@@ -1763,11 +1763,23 @@ static NSUInteger ShimMacModifiers(UIKeyModifierFlags f) {
 @implementation ShimTextPosition
 @end
 
-@interface ShimTextRange : UITextRange
+@interface ShimTextRange : UITextRange {
+    ShimTextPosition *_shimStart;
+    ShimTextPosition *_shimEnd;
+}
 @property (nonatomic, strong) ShimTextPosition *start;
 @property (nonatomic, strong) ShimTextPosition *end;
 @end
 @implementation ShimTextRange
+// Hand-written accessors: with the inherited UITextRange start/end in the
+// class chain, auto-synthesis of the start/end properties was skipped, so
+// the synthesized setStart:/setEnd: were missing at runtime and the first
+// textRangeFromPosition: crashed. Explicit methods keep dot-assignment
+// working on both our own and foreign range objects.
+- (ShimTextPosition *)start { return _shimStart; }
+- (ShimTextPosition *)end { return _shimEnd; }
+- (void)setStart:(ShimTextPosition *)s { _shimStart = s; }
+- (void)setEnd:(ShimTextPosition *)s { _shimEnd = s; }
 @end
 
 // Minimal tokenizer: the keyboard may ask the input view for one; boundary
