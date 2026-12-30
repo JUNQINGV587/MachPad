@@ -619,6 +619,55 @@ executable offsets, no private paths; the handle tables are bounded; the
 capability queries refuse unverifiable buffer writes; on-device
 verification (probe logs, repeated-trigger stability, baseline UI) is
 recorded per build in the private proof log.
+## 13. Frame pacing: CVDisplayLink → CADisplayLink bridge
+
+macOS apps pace rendering through CoreVideo's CVDisplayLink: create a link for
+a display, ask for its nominal refresh period, and optionally receive an output
+callback at every refresh. iOS ships no CVDisplayLink — the native mechanism is
+CADisplayLink. The CoreVideo override (`libShim_CoreVideo`) bridges the
+CVDisplayLink C API onto CADisplayLink:
+
+- **Create** (CVDisplayLinkCreateWithCGDisplay / CreateWithActiveCGDisplays /
+  CreateWithCGDisplays) returns an opaque handle backed by a small object holding
+  the display id, callback and state. Create hands out a +1 reference and Release
+  balances it (CFBridgingRetain/CFRelease), so repeated create/release cycles
+  neither leak run-loop timers nor leave wild pointers — the link retains its
+  target, so the handle outlives any pending main-thread invalidate.
+- **Start / Stop / IsRunning** drive a CADisplayLink added to the main run loop
+  (NSRunLoopCommonModes) with preferredFrameRateRange 60..maximumFramesPerSecond.
+  Every run-loop operation is marshalled to the main thread (run inline when the
+  caller is already there). Stop pauses the link (cheap resume), Start resumes it;
+  only Release invalidates it.
+- **GetNominalOutputVideoRefreshPeriod** answers CVTime{1, screen rate, 0}: apps
+  that compute a frame budget as timeScale/timeValue get the screen rate — 120 on
+  ProMotion displays, 60 on 60 Hz displays (no behaviour change there).
+  GetActualOutputVideoRefreshPeriod returns the same period as a double (seconds
+  per frame). GetCurrentTime fills a CVTimeStamp (version 0; videoTimeScale =
+  rate, videoRefreshPeriod = 1, videoTime counts frames, hostTime =
+  mach_absolute_time(), rateScalar = 1.0).
+- **SetOutputCallback** stores the callback; every tick it is called with a
+  macOS-compatible CVTimeStamp pair (inNow/inOutputTime) and flags. A callback
+  returning anything other than kCVReturnSuccess pauses the link (macOS
+  semantics). An app that never sets a callback keeps the link state alive
+  (frames still count; the screen keeps its raised cadence).
+
+Relationship to the scene-level ProMotion request: AppKit.m adds one global
+CADisplayLink when a window scene connects (ShimRequestHighRefreshRate) so
+iPadOS raises the screen above 60 Hz. The bridge adds one CADisplayLink per
+CVDisplayLink handle on Start; both coexist — each sets
+preferredFrameRateRange 60..maximumFramesPerSecond, which reinforces (never
+conflicts with) the scene request. On 60 Hz screens neither raises anything
+and both stay at the vsync rate.
+
+Verification: with `Documents/shim_debug.txt` present, SHIMLog prints
+create/start/stop/invalidate/dealloc with a live-handle counter, plus the first
+2 ticks and every 300th tick after (with the rate in use); leak checks compare
+live counts across repeated enter/exit cycles.
+
+Boundaries: the bridge is generic macOS API surface — no app names, no
+executable offsets, no private paths; handles are opaque, entry points are
+NULL-safe where the macOS API is; use-after-release is undefined, the same
+contract as macOS.
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`

@@ -516,6 +516,49 @@ CoreHaptics 探测结果），而不是通过「感受到」的震动。
 边界：桥接是通用 macOS API 面——无应用名、无可执行偏移、无私有路径；
 句柄表有界；能力查询拒绝写入无法验证的缓冲区；真机验证（探测日志、
 重复触发稳定性、基线界面）按构建记录在私有 proof 日志。
+## 13. 帧节奏：CVDisplayLink → CADisplayLink 桥接
+
+macOS 应用通过 CoreVideo 的 CVDisplayLink 控制渲染节奏：为显示器创建
+link、查询其名义刷新周期、并（可选）在每次刷新收到输出回调。iOS 没有
+CVDisplayLink——原生机制是 CADisplayLink。CoreVideo 覆盖层
+（`libShim_CoreVideo`）把 CVDisplayLink C API 桥接到 CADisplayLink：
+
+- **创建**（CVDisplayLinkCreateWithCGDisplay / CreateWithActiveCGDisplays /
+  CreateWithCGDisplays）返回不透明句柄，背后是一个保存显示器 id、回调与
+  状态的小对象。Create 交出 +1 引用、Release 配对释放
+  （CFBridgingRetain/CFRelease），因此反复创建/释放既不泄漏 run loop 计时器
+  也不留野指针——link 持有其 target，句柄一定活过任何待处理的主线程
+  invalidate。
+- **Start / Stop / IsRunning** 驱动加入主 run loop
+  （NSRunLoopCommonModes）的 CADisplayLink，preferredFrameRateRange 为
+  60..maximumFramesPerSecond。所有 run loop 操作都调度到主线程（调用方已在
+  主线程时直接执行）。Stop 暂停 link（恢复便宜），Start 恢复；只有 Release
+  会 invalidate。
+- **GetNominalOutputVideoRefreshPeriod** 返回 CVTime{1, 屏幕刷新率, 0}：把
+  帧预算算成 timeScale/timeValue 的应用得到屏幕刷新率——ProMotion 屏为
+  120，60 Hz 屏为 60（彼处行为不变）。
+  GetActualOutputVideoRefreshPeriod 以 double 返回同一周期（秒/帧）。
+  GetCurrentTime 填写 CVTimeStamp（version 0；videoTimeScale = 刷新率、
+  videoRefreshPeriod = 1、videoTime 按帧计数、hostTime = mach_absolute_time()、
+  rateScalar = 1.0）。
+- **SetOutputCallback** 保存回调；每个 tick 以 macOS 兼容的 CVTimeStamp
+  对（inNow/inOutputTime）与 flags 调用它。回调返回非 kCVReturnSuccess 会
+  暂停 link（macOS 语义）。从不设回调的应用保持 link 状态存活（帧仍计数；
+  屏幕保持抬升的节奏）。
+
+与场景级 ProMotion 请求的关系：AppKit.m 在窗口场景连接时添加一个全局
+CADisplayLink（ShimRequestHighRefreshRate），让 iPadOS 把屏幕抬到 60 Hz
+以上。桥接在每个 CVDisplayLink 句柄 Start 时添加一个 CADisplayLink；两者
+共存——各自设置 preferredFrameRateRange 60..maximumFramesPerSecond，只会
+强化（绝不冲突）场景请求。60 Hz 屏幕上两者都不抬升，保持 vsync 节奏。
+
+验证：存在 `Documents/shim_debug.txt` 时，SHIMLog 打印
+create/start/stop/invalidate/dealloc 及存活句柄计数，另有前 2 个 tick 与之后
+每 300 个 tick 一条（带所用刷新率）；泄漏检查比较反复进出后的存活计数。
+
+边界：桥接是通用 macOS API 面——无应用名、无可执行偏移、无私有路径；
+句柄不透明，macOS API 为 NULL 安全处入口亦 NULL 安全；use-after-release
+为未定义行为，与 macOS 契约相同。
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`
