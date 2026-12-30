@@ -123,6 +123,57 @@ class SceneLifecycleTest(unittest.TestCase):
         self.assertIn("ShimSceneLogGeometry", src)
         self.assertIn("ShimSceneScreensizeOp", src)
 
+    def test_sizesim_shared_fanout_and_reset(self):
+        src = self.test_appkit_m_identical_across_trees()
+        # The size-change fan-out must be a single shared function used by both
+        # the UIKit lifecycle callbacks and the sizesim debug command.
+        self.assertIn("ShimSceneHandleSizeChange", src)
+        # Every UIKit size/orientation/trait hook routes through it; the raw
+        # ShimSceneResizeNotify must not be called directly from the hooks.
+        hook_seg = src[src.index("- (void)viewWillTransitionToSize:"):
+                       src.index("- (void)sendPresses:")]
+        # 4 call sites: transition completion, orientation change, and both
+        # traitCollectionDidChange branches (iOS 17+ and legacy).
+        self.assertEqual(hook_seg.count("ShimSceneHandleSizeChange"), 4,
+                         "all UIKit size hooks must fan out via the shared function")
+        self.assertNotIn("ShimSceneResizeNotify", hook_seg)
+        # Dispatch must live in the multi-word branch: "sizesim <w> <h>"
+        # has >=2 tokens, so a handler inside the single-word (p.count < 2)
+        # branch would never see the argumented form (card 15d device gap).
+        needle = 'if ([p[0] isEqualToString:@"sizesim"])'
+        self.assertIn(needle, src, "sizesim dispatch missing")
+        orient_idx = src.index('isEqualToString:@"orient"')
+        self.assertGreater(src.index("ShimSceneSizesimOp(p)"), orient_idx,
+                           "sizesim dispatch must sit in the multi-word branch")
+        # The sizesim op calls the shared function too.
+        op_seg = src[src.index("static void ShimSceneSizesimOp"):
+                     src.index("@implementation NSWindowController")]
+        self.assertIn("ShimSceneHandleSizeChange", op_seg)
+        # sizesim reset clears the simulation and fans out the real bounds.
+        self.assertIn("sizesim reset", src)
+        self.assertIn("ShimSceneClearSimSize", src)
+        self.assertIn("simulation cleared", src)
+        # Parameter validation: out-of-range sizes are rejected and logged.
+        self.assertIn("rejected", op_seg)
+        self.assertIn("200..8192", src)
+        # The simulation must be reversible: the simulated-size branch in the
+        # fan-out only touches the shim-side host view; it never writes the
+        # real UIKit window bounds (the live-window sync below is unchanged).
+        fn_seg = src[src.index("static void ShimSceneResizeNotify(void) {"):
+                     src.index("static void ShimSceneLogGeometry(NSString *event) {")]
+        sim_branch = fn_seg[fn_seg.index("gShimSimSizeActive &&"):
+                            fn_seg.index("if (gWindow && bounds")]
+        self.assertNotIn("gWindow.frame =", sim_branch)
+        self.assertNotIn("gWindow.bounds =", sim_branch)
+        # screensize reflects the simulated size and marks it simulated=1.
+        self.assertIn("simulated=1", src)
+        self.assertIn("gShimSimSizeActive", src)
+        # Reset must restore the real window geometry: the fan-out writes the
+        # bounds directly (UIKit's setFrame:display: ignores frames while a
+        # root view is set), so ShimScreenBounds reads the true bounds back.
+        self.assertIn("gWindow.bounds = CGRectMake", src)
+        self.assertIn("gShimSimSize", src)
+
     def test_shim_handles_external_display_scene(self):
         src = self.test_appkit_m_identical_across_trees()
         self.assertIn("UIWindowSceneSessionRoleExternalDisplay", src)

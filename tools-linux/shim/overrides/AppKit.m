@@ -50,7 +50,26 @@ static void ShimTextBridgeAttach(id client, NSString *via);
 static void ShimTextBridgeDetach(void);
 static BOOL ShimIsTextClient(id v);
 
+// Debug size simulation (card 15d): when gShimSimSizeActive is set, every
+// shim-side geometry query (ShimScreenBounds / ShimDisplayScale) returns the
+// simulated logical point size instead of the live window/scene bounds. Set
+// only by the "sizesim <w> <h>" debug command, cleared by "sizesim reset".
+// The real UIKit window is never touched, so the simulation is reversible.
+static CGSize gShimSimSize;
+static BOOL gShimSimSizeActive = NO;
+static CGFloat gShimSimScaleOverride = 0;
+static void ShimSceneSetSimSize(CGFloat w, CGFloat h) {
+    gShimSimSize = CGSizeMake(w, h);
+    gShimSimSizeActive = YES;
+}
+static void ShimSceneClearSimSize(void) {
+    gShimSimSizeActive = NO;
+    gShimSimSize = CGSizeZero;
+    gShimSimScaleOverride = 0;
+}
+
 static CGRect ShimScreenBounds(void) {
+    if (gShimSimSizeActive) return CGRectMake(0, 0, gShimSimSize.width, gShimSimSize.height);
     if (gWindow) {
         CGRect b = gWindow.bounds;
         if (b.size.width > 0 && b.size.height > 0) return b;
@@ -75,6 +94,7 @@ static CGRect ShimScreenBounds(void) {
 // coordinate space to the game; touch coordinates are multiplied by the same
 // display scale before being delivered as AppKit events.
 static CGFloat ShimDisplayScale(void) {
+    if (gShimSimScaleOverride > 0) return gShimSimScaleOverride;
     if (gRootVC) {
         CGFloat s = gRootVC.view.traitCollection.displayScale;
         if (s > 0) return s;
@@ -1240,8 +1260,26 @@ static NSString *ShimOrientationName(NSInteger o) {
 static void ShimSceneResizeNotify(void) {
     CGRect bounds = ShimScreenBounds();
     CGRect logical = ShimLogicalScreenBounds();
+    // Debug simulation (sizesim): apply the simulated size to the shim-side
+    // geometry (host view frame + game window frames) and re-notify every
+    // window through the same DidResize path. Never touch the real UIKit
+    // window bounds, so the simulation stays reversible.
+    if (gShimSimSizeActive && bounds.size.width > 0 && bounds.size.height > 0) {
+        if (gRootVC.view) {
+            gRootVC.view.bounds = CGRectMake(0, 0, bounds.size.width, bounds.size.height);
+            gRootVC.view.frame = CGRectMake(0, 0, bounds.size.width, bounds.size.height);
+        }
+        for (UIView *v in gWindow.subviews) {
+            if (v == gRootVC.view) continue;
+            v.frame = bounds;
+        }
+    }
     if (gWindow && bounds.size.width > 0 && bounds.size.height > 0) {
         gWindow.frame = bounds;
+        // UIKit's setFrame:display: ignores the frame while a root view is set,
+        // so write the bounds directly to keep the shim window geometry in sync
+        // (this is the shim's own UIWindow subclass, not a real system window).
+        gWindow.bounds = CGRectMake(0, 0, bounds.size.width, bounds.size.height);
         for (UIView *v in gWindow.subviews) {
             if (v == gRootVC.view) continue;  // root view auto-resizes with the window
             v.frame = bounds;
@@ -1262,11 +1300,30 @@ static void ShimSceneLogGeometry(NSString *event) {
     CGFloat scale = ShimDisplayScale();
     NSInteger o = ShimInterfaceOrientation(scene);
     gShimLastOrientation = o;
-    SHIMLog(@"SHIM scene %@ orientation=%@ window=%.0fx%.0f screen=%.0fx%.0f logical=%.0fx%.0f scale=%.2f",
+    SHIMLog(@"SHIM scene %@ orientation=%@ window=%.0fx%.0f screen=%.0fx%.0f logical=%.0fx%.0f scale=%.2f%s",
             event, ShimOrientationName(o),
             gWindow ? gWindow.bounds.size.width : 0, gWindow ? gWindow.bounds.size.height : 0,
             bounds.size.width, bounds.size.height,
-            logical.size.width, logical.size.height, scale);
+            logical.size.width, logical.size.height, scale,
+            gShimSimSizeActive ? " simulated=1" : "");
+}
+
+// Single size-change fan-out shared by the UIKit callbacks (viewWillTransitionToSize
+// completion, viewDidLayoutSubviews orientation change, traitCollectionDidChange)
+// and the "sizesim" debug command: update the shim-side geometry, re-layout the
+// host view and every game window, then re-notify through the existing resize
+// path so the engine rebuilds its render targets exactly as it does after a real
+// window resize on macOS. newLogicalSize is the post-change logical point size.
+static void ShimSceneHandleSizeChange(CGSize newLogicalSize) {
+    if (newLogicalSize.width <= 0 || newLogicalSize.height <= 0) {
+        SHIMLog(@"SHIM scene resize: ignored invalid size %.0fx%.0f", newLogicalSize.width, newLogicalSize.height);
+        return;
+    }
+    ShimSceneResizeNotify();
+    SHIMLog(@"SHIM scene resize %.0fx%.0f scale=%.2f%s",
+            newLogicalSize.width, newLogicalSize.height, ShimDisplayScale(),
+            gShimSimSizeActive ? " simulated=1" : "");
+    ShimSceneLogGeometry(@"resize");
 }
 
 // Debug channel: "screensize" logs the current geometry; "orient l|p|u|d"
@@ -1274,6 +1331,47 @@ static void ShimSceneLogGeometry(NSString *event) {
 // respondsToSelector-guarded; logs an error when the platform refuses).
 static void ShimSceneScreensizeOp(void) {
     ShimSceneLogGeometry(@"screensize");
+}
+
+// "sizesim <w> <h>" simulates a window logical size (points) without touching
+// the real UIKit window: the shim-side geometry queries then answer with the
+// simulated size and the change fans out through the shared resize path, so the
+// engine re-lays out and re-renders at the new size deterministically. The
+// arguments are logical points (same convention as screensize output; the
+// device runs logical 1376x1032 at scale 2 = pixel 2752x2064). "sizesim reset"
+// clears the simulation and fans the real bounds out again. Range-checked
+// (200..8192); anything else is rejected and logged. Debug channel only.
+static void ShimSceneSizesimOp(NSArray<NSString *> *args) {
+    if (args.count < 2) {
+        SHIMLog(@"SHIM sizesim: usage: sizesim <w> <h> | sizesim reset");
+        return;
+    }
+    if ([args[1] isEqualToString:@"reset"]) {
+        if (!gShimSimSizeActive) {
+            SHIMLog(@"SHIM sizesim reset: no simulation active");
+            return;
+        }
+        ShimSceneClearSimSize();
+        SHIMLog(@"SHIM sizesim reset: simulation cleared, fanning out real bounds");
+        ShimSceneHandleSizeChange(ShimScreenBounds().size);
+        return;
+    }
+    if (args.count < 3) {
+        SHIMLog(@"SHIM sizesim: usage: sizesim <w> <h> | sizesim reset");
+        return;
+    }
+    CGFloat w = args[1].doubleValue;
+    CGFloat h = args[2].doubleValue;
+    if (w < 200 || h < 200 || w > 8192 || h > 8192) {
+        SHIMLog(@"SHIM sizesim: rejected %.0fx%.0f (outside 200..8192)", w, h);
+        return;
+    }
+    // Keep the existing display scale: the simulated size is in points, the
+    // logical coordinate space the game lays out in stays pixel-sized.
+    ShimSceneSetSimSize(w, h);
+    SHIMLog(@"SHIM sizesim: simulating %.0fx%.0f logical points (scale %.2f preserved)",
+            w, h, ShimDisplayScale());
+    ShimSceneHandleSizeChange(CGSizeMake(w, h));
 }
 
 static void ShimSceneOrientOp(NSString *which) {
@@ -1507,6 +1605,12 @@ static void ShimPollInputFile(void) {
             // Request a geometry update: orient l|p|u|d (deterministic rotation
             // verification on device). Failure is logged, never fatal.
             ShimSceneOrientOp(p[1]);
+        }
+        if ([p[0] isEqualToString:@"sizesim"]) {
+            // Simulated window size for resize fan-out verification: the op
+            // handles both the argumented form (sizesim <w> <h>) and the bare
+            // "sizesim reset" form (which can arrive with 1 or 2 tokens).
+            ShimSceneSizesimOp(p);
         }
         if ([p[0] isEqualToString:@"http"] && p.count >= 2) {
             // Debug channel: GET through the libcurl bridge (dlsym into
@@ -2032,9 +2136,7 @@ static NSUInteger ShimMacModifiers(UIKeyModifierFlags f) {
     [coordinator animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> ctx) {
         (void)ctx;
         CGRect nb = self.view.bounds;
-        SHIMLog(@"SHIM scene resize to %.0fx%.0f (transition complete)", nb.size.width, nb.size.height);
-        ShimSceneResizeNotify();
-        ShimSceneLogGeometry(@"resize");
+        ShimSceneHandleSizeChange(nb.size);
     }];
 }
 - (void)viewDidLayoutSubviews {
@@ -2043,8 +2145,7 @@ static NSUInteger ShimMacModifiers(UIKeyModifierFlags f) {
     NSInteger o = ShimInterfaceOrientation(scene);
     if (o != gShimLastOrientation) {
         SHIMLog(@"SHIM scene orientation changed to %@", ShimOrientationName(o));
-        ShimSceneLogGeometry(@"orientation");
-        ShimSceneResizeNotify();
+        ShimSceneHandleSizeChange(self.view.bounds.size);
     }
 }
 - (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection {
@@ -2052,13 +2153,11 @@ static NSUInteger ShimMacModifiers(UIKeyModifierFlags f) {
     if (@available(iOS 17.0, *)) {
         if ([self.traitCollection displayScale] != previousTraitCollection.displayScale ||
             [self.traitCollection horizontalSizeClass] != previousTraitCollection.horizontalSizeClass) {
-            ShimSceneLogGeometry(@"traits");
-            ShimSceneResizeNotify();
+            ShimSceneHandleSizeChange(self.view.bounds.size);
         }
     } else {
         if (self.traitCollection.displayScale != previousTraitCollection.displayScale) {
-            ShimSceneLogGeometry(@"traits");
-            ShimSceneResizeNotify();
+            ShimSceneHandleSizeChange(self.view.bounds.size);
         }
     }
 }
