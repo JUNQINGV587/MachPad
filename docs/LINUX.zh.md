@@ -559,6 +559,44 @@ create/start/stop/invalidate/dealloc 及存活句柄计数，另有前 2 个 tic
 边界：桥接是通用 macOS API 面——无应用名、无可执行偏移、无私有路径；
 句柄不透明，macOS API 为 NULL 安全处入口亦 NULL 安全；use-after-release
 为未定义行为，与 macOS 契约相同。
+## 14. 网络桥：libcurl → NSURLSession
+
+macOS 应用经 libcurl 访问网络（遥测、云同步、webhook）。iOS 没有 libcurl，
+且转换出的应用默认不得联网，因此转换时在 Info.plist 写入
+`SHIMBlockNetwork=true`（`convert_app.py --allow-network` 可翻转）。
+override `shim/overrides/libcurl.m` 在 NSURLSession 之上实现 curl 的
+easy/multi/slist 接口面：
+
+- **句柄**保存 URL、方法、头、体、超时、重定向策略、TLS 校验开关、
+  写/头回调指针与错误缓冲。`curl_easy_setopt` 覆盖 HTTP 栈实际用到的
+  选项编号（URL、POSTFIELDS/SIZE、HTTPHEADER、WRITEFUNCTION/WRITEDATA、
+  HEADERFUNCTION、ERRORBUFFER、TIMEOUT/CONNECTTIMEOUT(_MS)、
+  FOLLOWLOCATION、MAXREDIRS、SSL_VERIFYPEER/VERIFYHOST、USERAGENT 等）；
+  未知选项返回 CURLE_OK 并记录一次日志。`curl_easy_reset`/`duphandle`
+  与 `curl_slist` 系列均已提供。
+- **curl_easy_perform** 构造 NSMutableURLRequest（TLS 默认校验证书与主机名；
+  CURLOPT_SSL_VERIFYPEER=0 放宽，等同 curl -k），用临时（ephemeral）
+  NSURLSession data task 执行，调用方在信号量上等待、完成回调在会话自有
+  队列运行。调用方绝不会是会话线程，因此即使调用方是主线程也无死锁；
+  应用未设超时有安全上限兜底。响应体与头经 WRITEFUNCTION/HEADERFUNCTION
+  按 curl 语义回传（写回调未消费完 offered 字节即以 CURLE_WRITE_ERROR
+  失败）。
+- **结果**进入 getinfo（RESPONSE_CODE、EFFECTIVE_URL、TOTAL_TIME、
+  SIZE_DOWNLOAD、HEADER_SIZE 等）；失败把 NSURLError/状态码映射为 CURLE_*
+  并把消息写入 ERRORBUFFER；curl_easy_strerror 反向映射。多句柄可并行
+  驱动（每次 perform 独立会话/队列；仅日志加锁）。
+- **网络开关属于打包层而非 shim 层。** SHIMBlockNetwork=true 时全局阻断
+  协议让每个会话加载失败、传输降级为 CURLE_COULDNT_CONNECT——转换器承诺
+  的优雅离线行为。要让某个构建真正联网，用 --allow-network 转换或在打包
+  时把 plist 键置 false；桥接随即执行真实请求。
+
+调试通道（shim_input，需 `Documents/shim_debug.txt`）：`http <url>` 经桥接
+发 GET，`httppost <url> <body>` 发 POST；日志行只含 host、状态码、字节数
+与错误码——绝不含头、体、令牌或凭据。
+
+边界：通用 libcurl 接口面——无应用名、无硬编码地址或凭据、不记录敏感
+内容；重定向跟随以 NSURLSession 行为为准（公共 API 不提供拒绝跟随的
+手段），cookie/FTP/SMTP 选项接受但不复现。
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`

@@ -668,6 +668,53 @@ Boundaries: the bridge is generic macOS API surface — no app names, no
 executable offsets, no private paths; handles are opaque, entry points are
 NULL-safe where the macOS API is; use-after-release is undefined, the same
 contract as macOS.
+## 14. Network bridge: libcurl → NSURLSession
+
+macOS apps reach the network through libcurl (telemetry, cloud sync,
+webhooks). iOS has no libcurl, and converted apps must not phone home by
+default, so the conversion writes `SHIMBlockNetwork=true` into Info.plist
+(`convert_app.py --allow-network` flips it). The override
+`shim/overrides/libcurl.m` implements the curl easy/multi/slist surface on
+top of NSURLSession:
+
+- **Handles** keep URL, method, headers, body, timeouts, redirect policy, TLS
+  verification switches, write/header callback pointers and the error buffer.
+  `curl_easy_setopt` covers the option numbers an HTTP stack uses (URL,
+  POSTFIELDS/SIZE, HTTPHEADER, WRITEFUNCTION/WRITEDATA, HEADERFUNCTION,
+  ERRORBUFFER, TIMEOUT/CONNECTTIMEOUT(_MS), FOLLOWLOCATION, MAXREDIRS,
+  SSL_VERIFYPEER/VERIFYHOST, USERAGENT, ...); unknown options return
+  CURLE_OK and are logged once. `curl_easy_reset`/`duphandle` and the
+  `curl_slist` family are provided.
+- **curl_easy_perform** builds an NSMutableURLRequest (TLS verifies
+  certificate and hostname by default; CURLOPT_SSL_VERIFYPEER=0 relaxes it,
+  like curl -k) and runs an ephemeral NSURLSession data task, blocking the
+  caller on a semaphore while the completion runs on the session's own queue.
+  The caller is never a session thread, so this is deadlock-free even when
+  the caller is the main thread; a safety cap bounds the wait when the app
+  sets no timeout. Body and headers are delivered through
+  WRITEFUNCTION/HEADERFUNCTION with curl semantics (a write callback that
+  consumes fewer bytes than offered fails the transfer with CURLE_WRITE_ERROR).
+- **Results** land in getinfo (RESPONSE_CODE, EFFECTIVE_URL, TOTAL_TIME,
+  SIZE_DOWNLOAD, HEADER_SIZE, ...) and failures map NSURLError/status to
+  CURLE_* codes with the message in the ERRORBUFFER; curl_easy_strerror maps
+  them back. Multiple handles may be driven in parallel (each perform gets
+  its own session/queue; only logging is locked).
+- **The network gate is packaging, not shim.** With SHIMBlockNetwork=true the
+  global block protocol fails every session load and transfers degrade to
+  CURLE_COULDNT_CONNECT — the graceful offline behaviour the converter
+  promises. To let a build use the network, convert with --allow-network or
+  set the plist key to false at packaging time; the bridge then performs real
+  requests.
+
+Debug channel (shim_input, needs `Documents/shim_debug.txt`):
+`http <url>` performs a GET through the bridge and `httppost <url> <body>`
+a POST; the log line carries host, status, byte count and error code only —
+never headers, bodies, tokens or credentials.
+
+Boundaries: generic libcurl surface — no app names, no hardcoded addresses or
+credentials, nothing sensitive logged; redirect following follows NSURLSession
+(the public API offers no way to refuse them), and cookie/FTP/SMTP knobs are
+accepted but not reproduced.
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`

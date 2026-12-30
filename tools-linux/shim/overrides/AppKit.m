@@ -1346,7 +1346,31 @@ static void ShimPollInputFile(void) {
             }
             continue;
         }
-        if ([p[0] isEqualToString:@"click"] && p.count >= 3) {
+        if ([p[0] isEqualToString:@"http"] && p.count >= 2) {
+            // Debug channel: GET through the libcurl bridge (dlsym into
+            // libShim_libcurl, like the rumble command). Runs off the main
+            // thread; the bridge logs host/status/bytes/error only.
+            NSString *url = p[1];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                static void (*fn)(NSString *, NSString *, NSString *);
+                if (!fn) fn = (void (*)(NSString *, NSString *, NSString *))dlsym(RTLD_DEFAULT, "ShimCurlDebugOp");
+                if (!fn) { SHIMLog(@"SHIM http: curl bridge unavailable"); return; }
+                fn(@"http", url, nil);
+            });
+        } else if ([p[0] isEqualToString:@"httppost"] && p.count >= 3) {
+            // Debug channel: POST <url> <body>. The body is never logged.
+            NSString *url = p[1];
+            NSRange s1 = [raw rangeOfString:@" "];
+            NSString *rest = s1.location == NSNotFound ? @"" : [raw substringFromIndex:s1.location + 1];
+            NSRange s2 = [rest rangeOfString:@" "];
+            NSString *body = s2.location == NSNotFound ? @"" : [rest substringFromIndex:s2.location + 1];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                static void (*fn)(NSString *, NSString *, NSString *);
+                if (!fn) fn = (void (*)(NSString *, NSString *, NSString *))dlsym(RTLD_DEFAULT, "ShimCurlDebugOp");
+                if (!fn) { SHIMLog(@"SHIM httppost: curl bridge unavailable"); return; }
+                fn(@"httppost", url, body);
+            });
+        } else if ([p[0] isEqualToString:@"click"] && p.count >= 3) {
             CGPoint pt = CGPointMake(p[1].doubleValue * sz.width * scale, (1.0 - p[2].doubleValue) * sz.height * scale);
             ShimPostMouse(NSEventTypeMouseMoved, pt, w);
             ShimPostMouse(NSEventTypeLeftMouseDown, pt, w);
