@@ -229,14 +229,16 @@ class TestDlopenRedirect(unittest.TestCase):
         text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
         # the real loader must be resolved through the real libc, never through
         # the shim's own interposed symbol
-        # the real loader is resolved with dlsym(RTLD_NEXT, ...) so the interposed entry is
-        # skipped; RealLibc() would call dlopen() and re-enter the shim
-        self.assertIn("dlsym(RTLD_NEXT, \"dlopen\")", text,
-                      "real dlopen not resolved via RTLD_NEXT")
-        self.assertIn("dlsym(RTLD_NEXT, \"dlopen_preflight\")", text,
-                      "real dlopen_preflight not resolved via RTLD_NEXT")
+        # the real loader is called directly: dyld interpose does not apply to bindings inside
+        # the interposing image itself, so a direct dlopen() call binds to real libSystem
+        self.assertIn("return dlopen(path, flags);", text,
+                      "real dlopen not called directly")
+        self.assertIn("return dlopen_preflight(path);", text,
+                      "real dlopen_preflight not called directly")
         self.assertIn("tInLoader", text,
                       "re-entrancy guard missing")
+        self.assertNotIn("dlsym(RTLD_NEXT", text,
+                         "RTLD_NEXT resolution can re-enter the interposed entry")
 
     def test_thread_local_buffer(self):
         text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
