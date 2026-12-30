@@ -58,7 +58,27 @@ static BOOL ShimIsTextClient(id v);
 static CGSize gShimSimSize;
 static BOOL gShimSimSizeActive = NO;
 static CGFloat gShimSimScaleOverride = 0;
+// Save slots: store real window/rootVC geometry before simulation so that
+// ShimSceneClearSimSize can restore it. Without this, ShimSceneResizeNotify
+// writes the simulated size into gWindow.frame/bounds and gRootVC.view, and
+// after clearing the flag ShimScreenBounds() reads back the polluted values
+// instead of the real ones (card 15e root cause, fix 15f).
+static CGRect gShimSimSavedWindowFrame, gShimSimSavedWindowBounds;
+static CGRect gShimSimSavedRootFrame, gShimSimSavedRootBounds;
+static BOOL gShimSimSavedValid = NO;
 static void ShimSceneSetSimSize(CGFloat w, CGFloat h) {
+    // Save the real geometry before activating simulation. Only save when
+    // transitioning from inactive to active (avoids overwriting with already-
+    // simulated values on repeated calls).
+    if (!gShimSimSizeActive && gWindow) {
+        gShimSimSavedWindowFrame = gWindow.frame;
+        gShimSimSavedWindowBounds = gWindow.bounds;
+        if (gRootVC && gRootVC.view) {
+            gShimSimSavedRootFrame = gRootVC.view.frame;
+            gShimSimSavedRootBounds = gRootVC.view.bounds;
+        }
+        gShimSimSavedValid = YES;
+    }
     gShimSimSize = CGSizeMake(w, h);
     gShimSimSizeActive = YES;
 }
@@ -66,6 +86,18 @@ static void ShimSceneClearSimSize(void) {
     gShimSimSizeActive = NO;
     gShimSimSize = CGSizeZero;
     gShimSimScaleOverride = 0;
+    // Restore the real geometry that was saved when simulation started.
+    // This must happen before the caller reads ShimScreenBounds() again,
+    // so that the reset path fans out the true window size (1376x1032).
+    if (gShimSimSavedValid && gWindow) {
+        gWindow.frame = gShimSimSavedWindowFrame;
+        gWindow.bounds = gShimSimSavedWindowBounds;
+        if (gRootVC && gRootVC.view) {
+            gRootVC.view.frame = gShimSimSavedRootFrame;
+            gRootVC.view.bounds = gShimSimSavedRootBounds;
+        }
+    }
+    gShimSimSavedValid = NO;
 }
 
 static CGRect ShimScreenBounds(void) {

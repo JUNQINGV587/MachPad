@@ -174,6 +174,42 @@ class SceneLifecycleTest(unittest.TestCase):
         self.assertIn("gWindow.bounds = CGRectMake", src)
         self.assertIn("gShimSimSize", src)
 
+        # Card 15f: save/restore mechanism for real window geometry.
+        # ShimSceneSetSimSize must save gWindow.frame/bounds and gRootVC.view
+        # before activating simulation; ShimSceneClearSimSize must restore them.
+        self.assertIn("gShimSimSavedWindowFrame", src,
+                      "missing saved window frame slot")
+        self.assertIn("gShimSimSavedWindowBounds", src,
+                      "missing saved window bounds slot")
+        self.assertIn("gShimSimSavedRootFrame", src,
+                      "missing saved root view frame slot")
+        self.assertIn("gShimSimSavedRootBounds", src,
+                      "missing saved root view bounds slot")
+        self.assertIn("gShimSimSavedValid", src,
+                      "missing saved-geometry validity flag")
+        # SetSimSize must save when transitioning from inactive to active.
+        set_seg = src[src.index("static void ShimSceneSetSimSize"):
+                      src.index("static void ShimSceneClearSimSize")]
+        self.assertIn("!gShimSimSizeActive && gWindow", set_seg,
+                      "SetSimSize must guard save on inactive state")
+        self.assertIn("gShimSimSavedWindowFrame = gWindow.frame", set_seg,
+                      "SetSimSize must save window frame")
+        self.assertIn("gShimSimSavedRootFrame = gRootVC.view.frame", set_seg,
+                      "SetSimSize must save root view frame")
+        # ClearSimSize must restore saved geometry.
+        clear_seg = src[src.index("static void ShimSceneClearSimSize"):
+                        src.index("static CGRect ShimScreenBounds")]
+        self.assertIn("gShimSimSavedValid && gWindow", clear_seg,
+                      "ClearSimSize must check validity flag")
+        self.assertIn("gWindow.frame = gShimSimSavedWindowFrame", clear_seg,
+                      "ClearSimSize must restore window frame")
+        self.assertIn("gWindow.bounds = gShimSimSavedWindowBounds", clear_seg,
+                      "ClearSimSize must restore window bounds")
+        self.assertIn("gRootVC.view.frame = gShimSimSavedRootFrame", clear_seg,
+                      "ClearSimSize must restore root view frame")
+        self.assertIn("gRootVC.view.bounds = gShimSimSavedRootBounds", clear_seg,
+                      "ClearSimSize must restore root view bounds")
+
     def test_shim_handles_external_display_scene(self):
         src = self.test_appkit_m_identical_across_trees()
         self.assertIn("UIWindowSceneSessionRoleExternalDisplay", src)
