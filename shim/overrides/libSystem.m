@@ -1016,6 +1016,13 @@ EXPORT int rename(const char *a, const char *b) {
 // The real loader is resolved through the real libc, so the shim never re-enters its own
 // interposed entry. A NULL or empty path passes through untouched; the redirected path is
 // rebuilt in a thread-local buffer so concurrent loads on different threads do not collide.
+// The interposed dlopen can also be called by dyld itself while the process is still
+// initializing (a dependent library's load-command resolution); Redirect() reads config and
+// walks the file system, which is not safe in that window, so during it the path passes
+// through untouched. The flag flips at the first post-dyld call, so normal loads are
+// redirected as usual.
+static int ShimDyldInitDone;
+__attribute__((constructor)) static void ShimMarkDyldInitDone(void) { ShimDyldInitDone = 1; }
 static void *ShimRealDlopen(const char *path, int flags) {
     static void *(*real)(const char *, int);
     if (!real) real = (void *(*)(const char *, int))RealLibc("dlopen");
@@ -1027,13 +1034,13 @@ static int ShimRealDlopenPreflight(const char *path) {
     return real ? real(path) : 0;
 }
 static void *ShimDlopen(const char *path, int flags) {
-    if (!path || !*path) return ShimRealDlopen(path, flags);
+    if (!ShimDyldInitDone || !path || !*path) return ShimRealDlopen(path, flags);
     static _Thread_local char buf[PATH_MAX];
     const char *p = Redirect(path, buf, sizeof buf);
     return ShimRealDlopen(p, flags);
 }
 static int ShimDlopenPreflight(const char *path) {
-    if (!path || !*path) return ShimRealDlopenPreflight(path);
+    if (!ShimDyldInitDone || !path || !*path) return ShimRealDlopenPreflight(path);
     static _Thread_local char buf[PATH_MAX];
     const char *p = Redirect(path, buf, sizeof buf);
     return ShimRealDlopenPreflight(p);
