@@ -429,26 +429,44 @@ naming any app or engine:
   the window's `makeFirstResponder:` focuses — a stray `addSubview:` client
   never overwrites the focused field editor — and removing the client from
   its superview tears it down again.
-- **Input surface** — the bridge activates a real `UITextInput` view (a
-  2 pt strip at the screen bottom whose `hitTest` passes touches through to
-  the app). Becoming first responder raises the system keyboard, including CJK
-  IME composition; a small label previews the marked text until it commits.
-  The engine attaches its client during startup, before the app is active —
-  when UIKit does not present the keyboard — so the bridge retries on a
-  polled app-active / key-window state and a few delayed attempts, and
-  re-raises the keyboard whenever the engine (re)focuses the client. The
-  poll never registers an `NSNotificationCenter` observer: registrations
-  made through the shim's `addObserver:` hook race with CoreFoundation's
-  lazy notification-center initialization at cold start, so the hook
-  serializes every forwarded registration on one lock, drops malformed
-  input, the shim's own notification posts share that lock (a post racing
-  a registration tears the same lazy state), and the bridge polls instead
-  of observing.
+- **Input surface** — the bridge gives the engine a real, nearly invisible
+  `UITextField` as its UIKit input surface: 1×1 pt at the screen bottom,
+  alpha 0.02, autocorrection, autocapitalisation, spell-check and smart
+  quotes off. A real text field is the one UIKit view that reliably raises
+  the system keyboard — including CJK IME composition — for a first
+  responder in the key window of an active app (a hand-rolled `UITextInput`
+  view never presented it on device). The field's delegate captures
+  committed text through
+  `textField:shouldChangeCharactersInRange:replacementString:` and hands it
+  to the engine client's `insertText:replacementRange:` exactly as the
+  platform text system would; composition is detected via `markedTextRange`
+  and previewed in a small label but never committed mid-composition;
+  keyboard backspace is re-injected as the hardware delete-key event. The
+  engine owns the text, so the field never accumulates it.
+- **Deferred creation (cold-start safety)** — the engine attaches its text
+  client during startup, before the app is active. Creating the UIKit
+  surface — and making it first responder — at that moment races
+  CoreFoundation's lazy notification-centre initialisation against the
+  engine's own startup registrations (a cold-start SIGSEGV observed across
+  the text-input cards). So attach only records the client pointer: no view
+  is created and first responder is untouched until the app is active and
+  startup has had time to finish (deferred creation ≥2 s after attach,
+  rechecked every second up to 15 s), or a `kb` / `text` debug command asks
+  for it on demand. The bridge registers no `NSNotificationCenter` observer
+  through the shim's hooked registration path; the hook still serializes
+  every forwarded registration on one lock and drops malformed input, and
+  the shim's own notification posts share that lock (a post racing a
+  registration tears the same lazy state). The only bridge registration is
+  the block-API `UIKeyboardWillShow` diagnostic taken at deferred-creation
+  time — after the race window.
 - **Debug channel** — the scripted-input file accepts `text <utf8>` (commit
-  text through the bridge's real path), `mark <text>` / `unmark` (stage and
-  commit IME composition), `del` (delete one character) and `kb` (re-trigger
-  the keyboard), so CJK text can be verified without an IME; these commands
-  live only in the debug channel and change no product behaviour.
+  text through the bridge's real delivery path), `mark <text>` / `unmark`
+  (stage and commit composition via the preview overlay; real IME
+  composition cannot be driven from the debug channel — a method
+  limitation), `del` (inject the delete key) and `kb` (create the input
+  surface if needed and raise the keyboard), so CJK text can be verified
+  without an IME; these commands live only in the debug channel and change
+  no product behaviour.
 - **Text delivery** — committed text (`insertText:`), including multi-byte
   IME output, is forwarded to the engine client's
   `insertText:replacementRange:` exactly as the platform text system would;
@@ -459,16 +477,17 @@ naming any app or engine:
   self-inserting characters to the receiver's text-client contract, so a
   physical keyboard produces text through the app's existing path.
 - **Teardown** — when the client goes away or first responder moves elsewhere,
-  the bridge resigns the UIKit view and returns first responder to the root
+  the bridge resigns the hidden field and returns first responder to the root
   controller (the hardware keyboard path resumes).
 
 Boundaries: the bridge is contract-based — no executable addresses, offsets,
 app names or private paths; autocorrect and autocapitalisation are off (the
 app owns editing); the marked-text preview is a plain label, not a rich text
-view. It compiles inside the existing `libShim_AppKit` pipeline; on-device
-keyboard behaviour (IME composition, candidate bars, field focus handoff) must
-be confirmed on a device before any app that depends on it is considered
-working.
+view; the hidden field is a diagnostic-grade surface (1×1, near-invisible) —
+a product-quality field UI is out of scope. It compiles inside the existing
+`libShim_AppKit` pipeline; on-device keyboard behaviour (IME composition,
+candidate bars, field focus handoff) must be confirmed on a device before any
+app that depends on it is considered working.
 
 ## References
 

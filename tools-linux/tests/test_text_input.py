@@ -8,19 +8,24 @@ Standalone — no pytest, no build, no device. Verifies:
   * the converter's overrides(name) discovery rule picks the AppKit override
     files up by library name — mirrored here as pure path logic, convert_app.py
     is not imported;
-  * AppKit.m carries the generic text-bridge markers: a UIKit text input view
-    conforming to UITextInput, the engine text-client contract
-    (insertText:replacementRange:), IME composition handling (setMarkedText:/
-    unmarkText), delete injection, and the -[NSView interpretKeyEvents:]
-    forwarder that lets hardware keyboards produce text;
+  * AppKit.m carries the generic text-bridge markers: a hidden real UITextField
+    input surface (the one UIKit view that reliably raises the system keyboard)
+    with a UITextFieldDelegate that captures committed text (insertText:
+    replacementRange: engine contract), detects IME composition via
+    markedTextRange, re-injects backspace as the delete key, and the
+    -[NSView interpretKeyEvents:] forwarder that lets hardware keyboards
+    produce text;
   * the bridge adds no hardcoded executable offsets of its own (the touch
     path's offsets predate it and are out of scope);
   * the sources carry no absolute host paths (/data/...) or credential-shaped
     strings;
-  * card 09d R2 fix markers: the bridge polls for keyboard presentation
-    instead of registering NSNotificationCenter observers (cold-start
-    registration race), and the addObserver hook serializes forwarded
+  * card 09d R2 hardening markers: the addObserver hook serializes forwarded
     registrations and drops malformed input;
+  * card 09e R2 fix markers: attach is inert (records the client pointer only —
+    no UIKit view creation, no first-responder call), the input surface is
+    created by a deferred, app-active-gated creator, and the only notification
+    registration is the block-API keyboard-show diagnostic taken at
+    deferred-creation time (after the cold-start race window);
   * docs/LINUX.md and docs/LINUX.zh.md each gained the matching section
     (native text input bridge) before their references section.
 
@@ -44,34 +49,30 @@ APPKIT_FILES = ["AppKit.m", "AppKit_Flat.m", "AppKit_RuntimeHooks.m", "AppKit_St
 
 # Generic behaviour markers the bridge must carry (app-agnostic API names).
 MARKERS = [
-    "ShimTextInputView",                      # the UIKit text input view
-    "UITextInput",                            # conforms to the UIKit protocol
-    "insertText:replacementRange:",           # engine text-client contract
-    "setMarkedText:",                         # IME composition entry
-    "unmarkText",                             # composition cancel/commit
-    "deleteBackward",                         # UIKeyInput delete
-    "interpretKeyEvents:",                    # hardware keyboard text forwarder
-    "ShimTextBridgeAttach",                   # first-responder / client hook
+    "ShimTextInputField",                   # the hidden UITextField input surface
+    "UITextFieldDelegate",                  # delegate captures committed text
+    "shouldChangeCharactersInRange",        # commit capture point
+    "markedTextRange",                      # IME composition detection
+    "insertText:replacementRange:",         # engine text-client contract
+    "ShimTextBridgeInjectDelete",           # delete re-injection (delete key)
+    "interpretKeyEvents:",                  # hardware keyboard text forwarder
+    "ShimTextBridgeAttach",                 # first-responder / client hook
     "ShimTextBridgeDetach",
-    "SHIM text bridge",                       # log prefix
-    # Card 09c: keyboard re-raise + injection-target discrimination +
-    # debug text injection.
-    "imp == (IMP)ShimMissing",                # stub-IMP guard: stubs never clients
-    "ShimTextBridgeKeyboardRetry",            # keyboard retry path
-    "via=%@",                                 # attach source is logged
-    # Card 09d: R2 fix - the bridge polls for keyboard presentation instead
-    # of registering NSNotificationCenter observers (cold-start registration
-    # race), and the addObserver hook serializes forwarded registrations.
-    "ShimTextBridgeKeyboardPollTick",         # polled keyboard trigger
-    "ShimTextBridgeRegisterKeyboardRetry",    # polling timer lifecycle
-    "@synchronized (gAddObserverLock)",       # serialized registration hook
-    "if (!observer || !sel) return",          # malformed-input guard
-    "ShimTextInputViewEnsure",                # lazy input-view creation
-    'isEqualToString:@"text"',                # debug: text <utf8>
-    'isEqualToString:@"mark"',                # debug: mark <text>
-    'isEqualToString:@"unmark"',              # debug: unmark (commit)
-    'isEqualToString:@"del"',                 # debug: del (deleteBackward)
-    'isEqualToString:@"kb"',                  # debug: kb (focus retrigger)
+    "SHIM text bridge",                     # log prefix
+    # Card 09c: injection-target discrimination + debug text injection.
+    "imp == (IMP)ShimMissing",              # stub-IMP guard: stubs never clients
+    "via=%@",                               # attach source is logged
+    # Card 09e: deferred input-surface creation (R2) + hidden-field traits.
+    "ShimTextBridgeScheduleDeferred",       # attach only schedules creation
+    "ShimTextBridgeDeferredCreate",         # post-startup surface creation
+    "ShimTextInputFieldEnsure",             # lazy field creation (deferred/kb only)
+    "UIKeyboardWillShowNotification",       # keyboard-show diagnostic (block API)
+    "UITextAutocorrectionTypeNo",           # traits off: the app owns editing
+    'isEqualToString:@"text"',              # debug: text <utf8>
+    'isEqualToString:@"mark"',              # debug: mark <text>
+    'isEqualToString:@"unmark"',            # debug: unmark (commit)
+    'isEqualToString:@"del"',               # debug: del (delete injection)
+    'isEqualToString:@"kb"',                # debug: kb (raise keyboard)
 ]
 
 CRED = re.compile(r"(?i)(api[_-]?key|secret|password|token)\s*[:=]\s*['\"][^'\"]{8,}")
@@ -151,13 +152,16 @@ class TestBridgeContent(unittest.TestCase):
 
 
 class TestR2Fix(unittest.TestCase):
-    """Card 09d: the startup NSNotificationCenter registration race (R2).
+    """Cards 09d/09e: the cold-start registration race (R2).
 
-    The cold-start crash stack ran through the shim's addObserver hook into
-    CoreFoundation's lazy notification-center initialization. The fix has two
-    halves, both verified statically here: the hook serializes every forwarded
-    registration on one lock and drops malformed input; the text bridge never
-    registers observers (it polls the app-active / key-window state instead).
+    The crash stack ran through the shim's addObserver hook into CoreFoundation's
+    lazy notification-center initialization, racing the engine's own startup
+    registrations. Hardening (09d): the hook serializes every forwarded
+    registration on one lock and drops malformed input. Card 09e: the text
+    bridge no longer creates any UIKit view or touches first responder at
+    attach time — the input surface is created only after startup (deferred,
+    app-active gated) or on an explicit debug command — removing the
+    startup UIKit/CF work that raced those registrations.
     """
 
     def _appkit(self, d):
@@ -177,22 +181,57 @@ class TestR2Fix(unittest.TestCase):
             self.assertIn("gAddObserverLock = [NSObject new]", ctor,
                           "%s: the lock token is not created before the hook is installed" % APPKIT)
 
-    def test_bridge_polls_instead_of_observing(self):
+    def test_attach_is_inert(self):
+        """Attach records the client pointer only — no UIKit work (R2)."""
         for d in DIRS.values():
             body = self._appkit(d)
-            self.assertNotIn("ShimKeyboardRetryObserver", body,
-                             "%s: the bridge observer class must be gone (poll instead)" % APPKIT)
+            # Anchor inside the bridge section: the symbols are also
+            # forward-declared near the top of the file.
+            sec_start = body.index(BRIDGE_BEGIN)
+            start = body.index("static void ShimTextBridgeAttach(", sec_start)
+            end = body.index("static void ShimTextBridgeDetach(", start)
+            fn = body[start:end]
+            for banned in ("ShimTextInputFieldEnsure", "becomeFirstResponder",
+                           "resignFirstResponder", "addSubview",
+                           "timerWithTimeInterval", "dispatch_after"):
+                self.assertNotIn(banned, fn,
+                                 "%s: attach path must be inert, found %r" % (APPKIT, banned))
+            self.assertIn("gShimTextClient = client", fn,
+                          "%s: attach must record the client pointer" % APPKIT)
+            self.assertIn("ShimTextBridgeScheduleDeferred", fn,
+                          "%s: attach must schedule the deferred creator" % APPKIT)
+
+    def test_surface_creation_is_deferred_and_gated(self):
+        for d in DIRS.values():
+            body = self._appkit(d)
+            start = body.index("static void ShimTextBridgeDeferredCreate(void) {")
+            end = body.index("static void ShimTextBridgeScheduleDeferred(", start)
+            fn = body[start:end]
+            self.assertIn("UIApplicationStateActive", fn,
+                          "%s: deferred creation must gate on app-active state" % APPKIT)
+            self.assertIn("ShimTextInputFieldEnsure", fn,
+                          "%s: deferred creator must create the input surface" % APPKIT)
+            self.assertIn("becomeFirstResponder", fn,
+                          "%s: deferred creator must make the surface first responder" % APPKIT)
+            sched_start = end
+            sched = body[sched_start:sched_start + 500]
+            self.assertIn("dispatch_after", sched,
+                          "%s: scheduling must be a delayed recheck, not an immediate create" % APPKIT)
+
+    def test_no_hooked_registration_in_bridge(self):
+        for d in DIRS.values():
+            body = self._appkit(d)
             start = body.index(BRIDGE_BEGIN)
             end = body.index(BRIDGE_END, start)
             section = body[start:end]
+            # The hooked path is addObserver:selector:name:object: — a bridge
+            # call through it would contain "addObserver:". The block API
+            # (addObserverForName:...) does not, and is only taken at
+            # deferred-creation time (post-startup).
             self.assertNotIn("addObserver:", section,
-                             "%s: bridge section must not register NSNotificationCenter observers" % APPKIT)
-            self.assertIn("ShimTextBridgeKeyboardPollTick", section,
-                          "%s: bridge section lacks the polling tick" % APPKIT)
-            self.assertIn("ShimTextBridgeRegisterKeyboardRetry", section,
-                          "%s: bridge section lacks the polling lifecycle" % APPKIT)
-            self.assertIn("timerWithTimeInterval", section,
-                          "%s: the poll must be a plain timer (no registration path)" % APPKIT)
+                             "%s: bridge registers through the hooked path" % APPKIT)
+            self.assertIn("addObserverForName:", section,
+                          "%s: keyboard-show diagnostic missing" % APPKIT)
 
 
 class TestDocsSection(unittest.TestCase):
