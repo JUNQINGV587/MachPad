@@ -1279,6 +1279,10 @@ static NSEvent *ShimTakeEvent(uint64_t mask, BOOL dequeue) {
 // routes text operations to it through this entry point.
 static void ShimDebugTextInputOp(NSString *op, NSString *body);
 
+// The system-integration bridges (clipboard/alerts/pickers) live further down
+// too; the debug channel routes their commands through this entry point.
+static void ShimSystemIntegrationOp(NSString *cmd, NSString *body);
+
 // MARK: Scripted input (debug channel)
 // We push a file into the app container at Documents/shim_input.txt with lines
 //   click <fx> <fy>     (fractions of the window, origin top-left)
@@ -1320,6 +1324,11 @@ static void ShimPollInputFile(void) {
             if ([p[0] isEqualToString:@"del"] || [p[0] isEqualToString:@"kb"] || [p[0] isEqualToString:@"unmark"]) {
                 SHIMLog(@"SHIM text bridge debug %@ (focus retrigger)", p[0]);
                 ShimDebugTextInputOp(p[0], nil);
+            } else if ([p[0] isEqualToString:@"pbread"] || [p[0] isEqualToString:@"alert"] ||
+                       [p[0] isEqualToString:@"alertok"] || [p[0] isEqualToString:@"pbdismiss"] ||
+                       [p[0] isEqualToString:@"pick"] || [p[0] isEqualToString:@"pickok"] ||
+                       [p[0] isEqualToString:@"pickcancel"]) {
+                ShimSystemIntegrationOp(p[0], nil);
             }
             continue;
         }
@@ -1471,6 +1480,12 @@ static void ShimPollInputFile(void) {
                 [gEventQueue addObject:e];
             }
             SHIMLog(@"SHIM key %d", code);
+        } else if ([p[0] isEqualToString:@"pbwrite"] || [p[0] isEqualToString:@"alert"]) {
+            // Debug channel: pbwrite <utf8...> writes the system clipboard
+            // string; alert <title>|<message> presents a bridged NSAlert.
+            NSRange sp = [raw rangeOfString:@" "];
+            NSString *body = sp.location == NSNotFound ? @"" : [raw substringFromIndex:sp.location + 1];
+            ShimSystemIntegrationOp(p[0], body);
         } else if ([p[0] isEqualToString:@"text"] || [p[0] isEqualToString:@"mark"]) {
             // Debug text injection (debug channel only): push the rest of the
             // line through the bridge's real commit path into the attached text
@@ -2523,18 +2538,36 @@ static void ShimPostApp(NSString *name, SEL delegateSel) {
 }
 @end
 
-// MARK: NSAlert (logged; no UI yet)
+// MARK: System integration bridges — clipboard, alerts, file pickers
+// UIPasteboard / UIAlertController / UIDocumentPickerViewController back the
+// NSPasteboard / NSAlert / NSOpenPanel / NSSavePanel classes below. The waits
+// reuse the shim's UIKit context: the game thread IS the main thread (UIKit
+// runs on its own stack via ShimStartUIKitOnFiber, or directly from
+// -[NSApplication run]), and -[NSApplication nextEventMatchingMask:...]
+// already pumps the main run loop with CFRunLoopRunInMode — a modal wait uses
+// the same pump, so presenting a sheet never deadlocks the game loop, and
+// while a sheet is up the wait keeps polling the debug input channel so
+// on-device automation can present and end these surfaces deterministically.
+// Every path has a fallback: with no view controller to present on, or after
+// a wait timeout, the bridge logs (including the caller's frames, as the old
+// logged NSAlert stub did) and returns the classic stub default instead of
+// hanging the app.
 
-@interface NSAlert : NSObject
-@property (nonatomic, copy) NSString *messageText;
-@property (nonatomic, copy) NSString *informativeText;
-@end
+static UIViewController *ShimTopViewController(void) {
+    UIViewController *vc = gRootVC;
+    if (!vc) {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            UIWindow *w = ws.keyWindow ?: ws.windows.firstObject;
+            if (w.rootViewController) { vc = w.rootViewController; break; }
+        }
+    }
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
 
-@implementation NSAlert
-SHIM_RESOLVE
-- (id)addButtonWithTitle:(NSString *)title { SHIMLog(@"SHIM NSAlert button: %@", title); return nil; }
-- (NSInteger)runModal {
-    SHIMLog(@"SHIM NSAlert runModal: %@ | %@", self.messageText, self.informativeText);
+static void ShimLogCallerFrames(NSString *what) {
     void *frames[64];
     int n = backtrace(frames, 64);
     NSString *exeName = NSProcessInfo.processInfo.processName;
@@ -2542,11 +2575,532 @@ SHIM_RESOLVE
         Dl_info info;
         if (dladdr(frames[i], &info) && info.dli_fname && exeName.UTF8String &&
             strstr(info.dli_fname, exeName.UTF8String))
-            SHIMLog(@"SHIM NSAlert frame %d: +0x%lx", i, (unsigned long)((char *)frames[i] - (char *)info.dli_fbase));
+            SHIMLog(@"SHIM %@ frame %d: +0x%lx", what, i, (unsigned long)((char *)frames[i] - (char *)info.dli_fbase));
     }
-    return 1000;  // NSAlertFirstButtonReturn
+}
+
+// MARK: NSPasteboard → UIPasteboard
+// Text and file URLs are bridged as strings: UIPasteboard.strings carries the
+// text, URLs their absolute strings. changeCount is the shim's own counter,
+// incremented on every mutation.
+
+static long long gShimPasteboardChangeCount = 1;
+
+@interface NSPasteboard : NSObject
+@end
+
+@interface NSPasteboard ()
+@property (nonatomic, copy) NSString *shimName;
+@end
+
+@implementation NSPasteboard
+SHIM_RESOLVE
+
++ (instancetype)generalPasteboard {
+    static NSPasteboard *pb;
+    if (!pb) pb = [[NSPasteboard alloc] init];
+    return pb;
+}
+
++ (instancetype)pasteboardWithName:(NSString *)name {
+    static NSMutableDictionary<NSString *, NSPasteboard *> *named;
+    if (!named) named = [NSMutableDictionary new];
+    NSString *key = name.length ? name : @"";
+    NSPasteboard *pb = named[key];
+    if (!pb) {
+        pb = [[NSPasteboard alloc] init];
+        pb.shimName = key;
+        named[key] = pb;
+    }
+    return pb;
+}
+
+- (UIPasteboard *)shimUIPasteboard {
+    if (self.shimName.length) return [UIPasteboard pasteboardWithName:self.shimName create:YES];
+    return UIPasteboard.generalPasteboard;
+}
+
+- (long long)changeCount { return gShimPasteboardChangeCount; }
+
+- (void)clearContents {
+    [[self shimUIPasteboard] setStrings:@[]];
+    gShimPasteboardChangeCount++;
+    SHIMLog(@"SHIM NSPasteboard clearContents (%@)", self.shimName.length ? self.shimName : @"general");
+}
+
+- (BOOL)declareTypes:(NSArray<NSString *> *)types owner:(id)owner {
+    // macOS replaces the pasteboard contents; this bridge keeps strings only,
+    // so declareTypes records the intent and clears the payload.
+    [[self shimUIPasteboard] setStrings:@[]];
+    gShimPasteboardChangeCount++;
+    SHIMLog(@"SHIM NSPasteboard declareTypes: %@ (owner=%@; strings-only bridge)", types, owner);
+    return YES;
+}
+
+- (BOOL)addTypes:(NSArray<NSString *> *)types owner:(id)owner {
+    gShimPasteboardChangeCount++;
+    SHIMLog(@"SHIM NSPasteboard addTypes: %@ (owner=%@; strings-only bridge)", types, owner);
+    return YES;
+}
+
+- (BOOL)setString:(NSString *)str forType:(NSString *)type {
+    [[self shimUIPasteboard] setStrings:@[str ?: @""]];
+    gShimPasteboardChangeCount++;
+    SHIMLog(@"SHIM NSPasteboard setString forType %@: %lu chars", type, (unsigned long)str.length);
+    return YES;
+}
+
+- (NSString *)stringForType:(NSString *)type {
+    NSString *s = [[self shimUIPasteboard] string];
+    SHIMLog(@"SHIM NSPasteboard stringForType %@: %lu chars", type, (unsigned long)s.length);
+    return s;
+}
+
+- (NSArray<NSString *> *)types {
+    UIPasteboard *pb = [self shimUIPasteboard];
+    NSMutableArray<NSString *> *out = [NSMutableArray new];
+    if (pb.string.length) {
+        [out addObject:@"public.utf8-plain-text"];  // NSPasteboardTypeString
+        [out addObject:@"NSStringPboardType"];
+    }
+    if (pb.URLs.count) {
+        [out addObject:@"public.file-url"];  // NSPasteboardTypeFileURL
+        [out addObject:@"NSURLPboardType"];
+    }
+    return out;
+}
+
+- (BOOL)writeObjects:(NSArray *)objects {
+    NSMutableArray<NSString *> *strings = [NSMutableArray new];
+    for (id o in objects) {
+        if ([o isKindOfClass:NSString.class]) [strings addObject:o];
+        else if ([o isKindOfClass:NSURL.class]) [strings addObject:[(NSURL *)o absoluteString]];
+        else if ([o isKindOfClass:NSNumber.class]) [strings addObject:[o stringValue]];
+    }
+    if (!strings.count) {
+        SHIMLog(@"SHIM NSPasteboard writeObjects: nothing string-bridgeable (%lu objects)", (unsigned long)objects.count);
+        return NO;
+    }
+    [[self shimUIPasteboard] setStrings:strings];
+    gShimPasteboardChangeCount++;
+    SHIMLog(@"SHIM NSPasteboard writeObjects: wrote %lu string(s)", (unsigned long)strings.count);
+    return YES;
+}
+
+- (NSArray *)readObjectsForClasses:(NSArray *)classes options:(NSDictionary *)options {
+    UIPasteboard *pb = [self shimUIPasteboard];
+    NSMutableArray *out = [NSMutableArray new];
+    for (Class c in classes) {
+        if (c == NSURL.class) {
+            for (NSString *u in pb.URLs) [out addObject:[NSURL URLWithString:u]];
+        } else {
+            NSString *s = pb.string;
+            if (s.length) [out addObject:s];
+        }
+    }
+    SHIMLog(@"SHIM NSPasteboard readObjectsForClasses: %lu class(es) -> %lu object(s)",
+            (unsigned long)classes.count, (unsigned long)out.count);
+    return out;
 }
 @end
+
+// MARK: NSAlert → UIAlertController
+// Buttons: the first added button gets the default style, the second the
+// cancel style, the rest default. runModal returns NSAlertFirstButtonReturn
+// (1000), NSAlertSecondButtonReturn (1001), NSAlertThirdButtonReturn (1002)...
+// in the order the buttons were added.
+
+@interface ShimAlertWait : NSObject
+@property (nonatomic, assign) BOOL done;
+@property (nonatomic, assign) NSInteger result;   // NSAlertFirstButtonReturn + button index
+@property (nonatomic, strong) dispatch_semaphore_t sem;
+@end
+@implementation ShimAlertWait
+@end
+
+static ShimAlertWait *gShimAlertWait;        // current runModal wait (debug channel ends it)
+static UIAlertController *gShimAlertVC;      // alert currently on screen
+
+static UIAlertController *ShimMakeAlert(NSString *title, NSString *message, NSArray<NSString *> *titles,
+                                        void (^onButton)(NSInteger ret)) {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:message
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    if (!titles.count) titles = @[@"OK"];
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        UIAlertActionStyle style = i == 0 ? UIAlertActionStyleDefault
+                                   : (i == 1 ? UIAlertActionStyleCancel : UIAlertActionStyleDefault);
+        NSInteger ret = 1000 + (NSInteger)i;   // NSAlertFirstButtonReturn + index
+        [ac addAction:[UIAlertAction actionWithTitle:titles[i] style:style
+                                            handler:^(UIAlertAction *) { if (onButton) onButton(ret); }]];
+    }
+    return ac;
+}
+
+@interface NSAlert : NSObject
+@property (nonatomic, copy) NSString *messageText;
+@property (nonatomic, copy) NSString *informativeText;
+@property (nonatomic, assign) NSInteger alertStyle;   // NSAlertStyleWarning/Informational/Critical
+@property (nonatomic, strong) id icon;                 // NSImage; kept, not rendered
+@end
+
+@interface NSAlert ()
+@property (nonatomic, strong) NSMutableArray<NSString *> *buttonTitles;
+@end
+
+@implementation NSAlert
+SHIM_RESOLVE
+
+- (id)addButtonWithTitle:(NSString *)title {
+    if (!self.buttonTitles) self.buttonTitles = [NSMutableArray new];
+    [self.buttonTitles addObject:title ?: @"OK"];
+    SHIMLog(@"SHIM NSAlert button: %@", title);
+    return nil;  // engines that keep the returned button keep working through shim stubs
+}
+
+- (NSInteger)runModal {
+    SHIMLog(@"SHIM NSAlert runModal: %@ | %@", self.messageText, self.informativeText);
+    UIViewController *presenter = ShimTopViewController();
+    if (!presenter) {
+        SHIMLog(@"SHIM NSAlert: no presenter — falling back to the logged-stub behaviour");
+        ShimLogCallerFrames(@"NSAlert");
+        return 1000;  // NSAlertFirstButtonReturn
+    }
+    ShimAlertWait *wait = [ShimAlertWait new];
+    wait.result = 1000;
+    wait.sem = dispatch_semaphore_create(0);
+    UIAlertController *ac = ShimMakeAlert(self.messageText, self.informativeText, self.buttonTitles, ^(NSInteger ret) {
+        wait.result = ret;
+        wait.done = YES;
+        dispatch_semaphore_signal(wait.sem);
+    });
+    gShimAlertWait = wait;
+    gShimAlertVC = ac;
+    dispatch_async(dispatch_get_main_queue(), ^{ [presenter presentViewController:ac animated:YES completion:nil]; });
+    if ([NSThread isMainThread]) {
+        // Same pump as -[NSApplication nextEventMatchingMask:...]: the main
+        // run loop delivers the sheet's actions; keep polling the debug
+        // channel so alertok/pbdismiss can end the sheet on-device.
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 120;
+        while (!wait.done && CFAbsoluteTimeGetCurrent() < deadline) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, true);
+            ShimPollInputFile();
+        }
+    } else {
+        dispatch_semaphore_wait(wait.sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_SEC)));
+    }
+    gShimAlertWait = nil;
+    gShimAlertVC = nil;
+    if (!wait.done) {
+        SHIMLog(@"SHIM NSAlert: wait timed out — returning NSAlertFirstButtonReturn");
+        [ac dismissViewControllerAnimated:YES completion:nil];
+        return 1000;
+    }
+    SHIMLog(@"SHIM NSAlert: caller received button return %ld", (long)wait.result);
+    return wait.result;
+}
+
+- (void)beginSheetModalForWindow:(NSWindow *)window completionHandler:(void (^)(NSInteger))handler {
+    SHIMLog(@"SHIM NSAlert beginSheetModal: %@ | %@", self.messageText, self.informativeText);
+    UIViewController *presenter = ShimTopViewController();
+    if (!presenter) {
+        SHIMLog(@"SHIM NSAlert sheet: no presenter — completing with NSAlertFirstButtonReturn");
+        if (handler) handler(1000);
+        return;
+    }
+    UIAlertController *ac = ShimMakeAlert(self.messageText, self.informativeText, self.buttonTitles, ^(NSInteger ret) {
+        if (handler) handler(ret);
+    });
+    dispatch_async(dispatch_get_main_queue(), ^{ [presenter presentViewController:ac animated:YES completion:nil]; });
+}
+@end
+
+// MARK: NSOpenPanel / NSSavePanel → UIDocumentPickerViewController
+// runModal presents an import-mode picker and returns NSModalResponseOK (1)
+// with the picked URLs, or NSModalResponseCancel (0). Extension names are
+// mapped best-effort to UTIs; already-UTI strings pass through. The save
+// panel's nameFieldStringValue/canCreateDirectories are recorded and logged —
+// the iOS picker cannot pre-name a file or create directories, so those stay
+// best-effort.
+
+static NSString *ShimUTIForName(NSString *name) {
+    static NSDictionary<NSString *, NSString *> *map;
+    if (!map) map = @{
+        @"txt": @"public.plain-text", @"text": @"public.plain-text", @"md": @"public.plain-text",
+        @"rtf": @"public.rtf", @"csv": @"public.comma-separated-values",
+        @"json": @"public.json", @"xml": @"public.xml", @"plist": @"com.apple.property-list",
+        @"png": @"public.png", @"jpg": @"public.jpeg", @"jpeg": @"public.jpeg",
+        @"gif": @"com.compuserve.gif", @"heic": @"public.heic", @"tiff": @"public.tiff",
+        @"bmp": @"public.bmp", @"pdf": @"com.adobe.pdf",
+        @"mp4": @"public.mpeg-4", @"mov": @"public.movie", @"avi": @"public.avi",
+        @"mp3": @"public.mp3", @"wav": @"public.audio", @"aiff": @"public.aiff-audio",
+        @"zip": @"public.zip-archive",
+    };
+    NSString *n = name.lowercaseString;
+    if ([n hasPrefix:@"."]) n = [n substringFromIndex:1];
+    return map[n] ?: @"public.item";
+}
+
+@interface ShimPickerWait : NSObject
+@property (nonatomic, assign) BOOL done;
+@property (nonatomic, assign) BOOL cancelled;
+@property (nonatomic, strong) NSArray<NSURL *> *urls;
+@property (nonatomic, strong) dispatch_semaphore_t sem;
+@end
+@implementation ShimPickerWait
+@end
+
+@interface ShimPickerDelegate : NSObject <UIDocumentPickerDelegate>
+@property (nonatomic, strong) ShimPickerWait *wait;
+@end
+@implementation ShimPickerDelegate
+- (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    SHIMLog(@"SHIM picker: picked %lu URL(s)", (unsigned long)urls.count);
+    self.wait.urls = urls ?: @[];
+    self.wait.cancelled = NO;
+    self.wait.done = YES;
+    dispatch_semaphore_signal(self.wait.sem);
+    [c dismissViewControllerAnimated:YES completion:nil];
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)c {
+    SHIMLog(@"SHIM picker: cancelled");
+    self.wait.cancelled = YES;
+    self.wait.done = YES;
+    dispatch_semaphore_signal(self.wait.sem);
+    [c dismissViewControllerAnimated:YES completion:nil];
+}
+@end
+
+static ShimPickerWait *gShimPickerWait;
+static UIDocumentPickerViewController *gShimPickerVC;
+static ShimPickerDelegate *gShimPickerDelegate;
+
+static NSInteger ShimRunDocumentPicker(NSString *title, NSString *message, NSArray<NSString *> *fileTypes,
+                                       NSArray *contentTypes, BOOL multiple, NSArray<NSURL *> **outURLs) {
+    *outURLs = nil;
+    UIViewController *presenter = ShimTopViewController();
+    if (!presenter) {
+        SHIMLog(@"SHIM panel: no presenter — falling back to NSModalResponseCancel");
+        return 0;
+    }
+    NSMutableArray<NSString *> *types = [NSMutableArray new];
+    for (NSString *t in fileTypes) {
+        if (![t isKindOfClass:NSString.class] || !t.length) continue;
+        [types addObject:[t containsString:@"/"] ? t : ShimUTIForName(t)];
+    }
+    for (id t in contentTypes) {  // UTType objects: best effort via identifier
+        if ([t respondsToSelector:@selector(identifier)]) {
+            NSString *uti = [t performSelector:@selector(identifier)];
+            if ([uti isKindOfClass:NSString.class] && uti.length) [types addObject:uti];
+        }
+    }
+    if (!types.count) [types addObject:@"public.item"];
+    SHIMLog(@"SHIM panel: presenting picker title=%@ types=%@ multiple=%d", title, types, multiple);
+    ShimPickerWait *wait = [ShimPickerWait new];
+    wait.sem = dispatch_semaphore_create(0);
+    SEL initSel = @selector(initWithDocumentTypes:inMode:);  // string UTIs: no UTType framework link needed
+    UIDocumentPickerViewController *dp = nil;
+    if ([UIDocumentPickerViewController instancesRespondToSelector:initSel]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        dp = [[UIDocumentPickerViewController alloc] initWithDocumentTypes:types inMode:UIDocumentPickerModeImport];
+#pragma clang diagnostic pop
+    }
+    if (!dp) {
+        SHIMLog(@"SHIM panel: picker unavailable on this OS — returning NSModalResponseCancel");
+        return 0;
+    }
+    dp.allowsMultipleSelection = multiple;
+    ShimPickerDelegate *del = [ShimPickerDelegate new];
+    del.wait = wait;
+    dp.delegate = del;
+    gShimPickerWait = wait;
+    gShimPickerVC = dp;
+    gShimPickerDelegate = del;
+    dispatch_async(dispatch_get_main_queue(), ^{ [presenter presentViewController:dp animated:YES completion:nil]; });
+    if ([NSThread isMainThread]) {
+        CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 120;
+        while (!wait.done && CFAbsoluteTimeGetCurrent() < deadline) {
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, true);
+            ShimPollInputFile();
+        }
+    } else {
+        dispatch_semaphore_wait(wait.sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_SEC)));
+    }
+    gShimPickerWait = nil;
+    gShimPickerVC = nil;
+    gShimPickerDelegate = nil;
+    if (!wait.done) {
+        SHIMLog(@"SHIM panel: wait timed out — returning NSModalResponseCancel");
+        [dp dismissViewControllerAnimated:YES completion:nil];
+        return 0;
+    }
+    *outURLs = wait.urls ?: @[];
+    NSInteger r = (wait.urls.count && !wait.cancelled) ? 1 : 0;  // NSModalResponseOK / NSModalResponseCancel
+    SHIMLog(@"SHIM panel: response %ld urls=%@", (long)r, *outURLs);
+    return r;
+}
+
+@interface NSOpenPanel : NSObject
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *messageText;
+@property (nonatomic, copy) NSString *prompt;
+@property (nonatomic, assign) BOOL allowsMultipleSelection;
+@property (nonatomic, assign) BOOL canChooseFiles;
+@property (nonatomic, assign) BOOL canChooseDirectories;
+@property (nonatomic, assign) BOOL canCreateDirectories;
+@property (nonatomic, copy) NSArray<NSString *> *allowedFileTypes;
+@property (nonatomic, copy) NSArray *allowedContentTypes;
+@property (nonatomic, copy) NSArray<NSURL *> *URLs;
+@property (nonatomic, strong) NSURL *URL;
+@property (nonatomic, strong) NSURL *directoryURL;
+@end
+
+@implementation NSOpenPanel
+SHIM_RESOLVE
+- (NSInteger)runModal {
+    SHIMLog(@"SHIM NSOpenPanel runModal: title=%@ types=%@ multiple=%d dirs=%d",
+           self.title, self.allowedFileTypes, self.allowsMultipleSelection, self.canChooseDirectories);
+    NSArray<NSURL *> *urls = nil;
+    NSInteger r = ShimRunDocumentPicker(self.title, self.messageText ?: self.prompt, self.allowedFileTypes,
+                                        self.allowedContentTypes, self.allowsMultipleSelection, &urls);
+    self.URLs = urls;
+    self.URL = urls.firstObject;
+    if (r == 1 && self.canChooseDirectories) self.directoryURL = urls.firstObject;
+    return r;
+}
+@end
+
+@interface NSSavePanel : NSObject
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *messageText;
+@property (nonatomic, copy) NSString *prompt;
+@property (nonatomic, copy) NSString *nameFieldStringValue;
+@property (nonatomic, assign) BOOL canCreateDirectories;
+@property (nonatomic, copy) NSArray<NSString *> *allowedFileTypes;
+@property (nonatomic, copy) NSArray *allowedContentTypes;
+@property (nonatomic, copy) NSArray<NSURL *> *URLs;
+@property (nonatomic, strong) NSURL *URL;
+@property (nonatomic, strong) NSURL *directoryURL;
+@end
+
+@implementation NSSavePanel
+SHIM_RESOLVE
+- (NSInteger)runModal {
+    SHIMLog(@"SHIM NSSavePanel runModal: title=%@ name=%@ types=%@ (name/canCreateDirectories are best-effort: the iOS picker cannot pre-name)",
+           self.title, self.nameFieldStringValue, self.allowedFileTypes);
+    NSArray<NSURL *> *urls = nil;
+    NSInteger r = ShimRunDocumentPicker(self.title, self.messageText ?: self.prompt, self.allowedFileTypes,
+                                        self.allowedContentTypes, NO, &urls);
+    self.URLs = urls;
+    self.URL = urls.firstObject;
+    if (r == 1) self.directoryURL = urls.firstObject;
+    return r;
+}
+@end
+
+// MARK: System-integration debug channel (shim_input commands)
+// Debug-only commands for deterministic on-device verification of the bridges
+// above; product behaviour is unaffected (without these commands the classes
+// behave exactly as defined above). This device cannot inject taps into system
+// sheets, so alertok/pbdismiss/pickcancel/pickok end the surfaces
+// programmatically.
+
+static void ShimPickerEndDebug(NSString *how) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIDocumentPickerViewController *dp = gShimPickerVC;
+        ShimPickerDelegate *del = gShimPickerDelegate;
+        if (!dp || !del) { SHIMLog(@"SHIM %@: no picker on screen", how); return; }
+        if ([how isEqualToString:@"pickok"]) {
+            // Stage a selection: prefer an existing file under Documents
+            // (hello.txt first), else create a small one, so runModal returns
+            // NSModalResponseOK with a real URL through the real delegate path.
+            NSFileManager *fm = NSFileManager.defaultManager;
+            NSString *docs = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"];
+            NSURL *pick = nil;
+            NSString *pref = [docs stringByAppendingPathComponent:@"hello.txt"];
+            if ([fm fileExistsAtPath:pref]) pick = [NSURL fileURLWithPath:pref];
+            else {
+                for (NSString *n in [fm contentsOfDirectoryAtPath:docs error:nil]) {
+                    NSString *p = [docs stringByAppendingPathComponent:n];
+                    BOOL isDir = NO;
+                    if ([fm fileExistsAtPath:p isDirectory:&isDir] && !isDir) { pick = [NSURL fileURLWithPath:p]; break; }
+                }
+            }
+            if (!pick) {
+                NSString *p = [docs stringByAppendingPathComponent:@"shim_pick_ok.txt"];
+                if ([@"" writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil])
+                    pick = [NSURL fileURLWithPath:p];
+            }
+            if (!pick) { SHIMLog(@"SHIM pickok: no file to stage — leaving picker up"); return; }
+            SHIMLog(@"SHIM pickok: staging selection %@", pick);
+            [del documentPicker:dp didPickDocumentsAtURLs:@[pick]];
+        } else {
+            SHIMLog(@"SHIM %@: cancelling picker", how);
+            [del documentPickerWasCancelled:dp];
+        }
+    });
+}
+
+static void ShimSystemIntegrationOp(NSString *cmd, NSString *body) {
+    if ([cmd isEqualToString:@"pbwrite"]) {
+        NSString *s = body ?: @"";
+        [UIPasteboard.generalPasteboard setStrings:s.length ? @[s] : @[]];
+        gShimPasteboardChangeCount++;
+        SHIMLog(@"SHIM pbwrite: wrote %lu chars (changeCount=%lld)", (unsigned long)s.length, gShimPasteboardChangeCount);
+        return;
+    }
+    if ([cmd isEqualToString:@"pbread"]) {
+        NSString *s = UIPasteboard.generalPasteboard.string;
+        SHIMLog(@"SHIM pbread: len=%lu content=%@", (unsigned long)s.length, s ?: @"");
+        return;
+    }
+    if ([cmd isEqualToString:@"alert"]) {
+        NSString *title = @"SHIM alert", *msg = body ?: @"";
+        NSRange bar = [msg rangeOfString:@"|"];
+        if (bar.location != NSNotFound) {
+            title = [msg substringToIndex:bar.location];
+            msg = [msg substringFromIndex:bar.location + 1];
+        }
+        NSAlert *a = [NSAlert new];
+        a.messageText = title;
+        a.informativeText = msg;
+        [a addButtonWithTitle:@"OK"];
+        [a addButtonWithTitle:@"Cancel"];
+        NSInteger r = [a runModal];
+        SHIMLog(@"SHIM alert debug: runModal returned %ld", (long)r);
+        return;
+    }
+    if ([cmd isEqualToString:@"alertok"] || [cmd isEqualToString:@"pbdismiss"]) {
+        BOOL firstButton = [cmd isEqualToString:@"alertok"];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gShimAlertVC) {
+                [gShimAlertVC dismissViewControllerAnimated:YES completion:nil];
+                SHIMLog(@"SHIM %@: alert dismissed", cmd);
+            }
+            if (gShimAlertWait && !gShimAlertWait.done) {
+                if (firstButton) gShimAlertWait.result = 1000;  // NSAlertFirstButtonReturn
+                gShimAlertWait.done = YES;
+                dispatch_semaphore_signal(gShimAlertWait.sem);
+                SHIMLog(@"SHIM %@: alert wait ended, result=%ld", cmd, (long)gShimAlertWait.result);
+            }
+            if (!gShimAlertVC && gShimPickerVC) ShimPickerEndDebug(@"pbdismiss");
+        });
+        return;
+    }
+    if ([cmd isEqualToString:@"pick"]) {
+        NSOpenPanel *p = [NSOpenPanel new];
+        p.title = @"SHIM pick";
+        p.canChooseFiles = YES;
+        NSInteger r = [p runModal];
+        SHIMLog(@"SHIM pick debug: runModal returned %ld urls=%@", (long)r, p.URLs);
+        return;
+    }
+    if ([cmd isEqualToString:@"pickok"] || [cmd isEqualToString:@"pickcancel"]) {
+        ShimPickerEndDebug(cmd);
+        return;
+    }
+    SHIMLog(@"SHIM sysint debug: unknown command %@", cmd);
+}
 
 // MARK: NSBitmapImageRep
 // SDL's Cocoa_CreateCursor builds a bitmap rep, then memcpy's the surface into

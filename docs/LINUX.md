@@ -504,6 +504,62 @@ a product-quality field UI is out of scope. It compiles inside the existing
 candidate bars, field focus handoff) must be confirmed on a device before any
 app that depends on it is considered working.
 
+## 11. System integration bridges: clipboard, alerts, file pickers
+
+macOS apps reach the system through NSPasteboard (clipboard), NSAlert
+(alerts) and NSOpenPanel / NSSavePanel (file pickers). The AppKit override
+now bridges all four onto their UIKit counterparts:
+
+- **NSPasteboard → UIPasteboard** — +generalPasteboard /
+  +pasteboardWithName:, changeCount (the shim keeps its own counter and
+  increments it on every mutation), clearContents, declareTypes:owner:,
+  addTypes:owner:, setString:forType: / stringForType:, types, writeObjects:
+  and readObjectsForClasses:options: (NSString / NSURL). Payloads are bridged
+  as strings: text goes through UIPasteboard.strings, file URLs through their
+  absolute strings.
+- **NSAlert → UIAlertController** — messageText / informativeText / alertStyle
+  / icon are kept; addButtonWithTitle: appends buttons (the first gets the
+  default style, the second the cancel style). runModal presents the alert in
+  the current UI context and blocks until the caller's button is chosen,
+  returning NSAlertFirstButtonReturn (1000), NSAlertSecondButtonReturn (1001),
+  NSAlertThirdButtonReturn (1002)...; beginSheetModalForWindow:
+  completionHandler: presents without blocking and calls back with the same
+  button return.
+- **NSOpenPanel / NSSavePanel → UIDocumentPickerViewController** — runModal
+  presents an import-mode picker and returns NSModalResponseOK (1) with the
+  picked URLs / URL, or NSModalResponseCancel (0). allowsMultipleSelection,
+  allowedFileTypes (extension names are mapped best-effort to UTIs) and
+  allowedContentTypes are honoured; nameFieldStringValue / canCreateDirectories
+  are recorded and logged — the iOS picker cannot pre-name a file or create
+  directories, so those stay best-effort.
+
+The waits reuse the shim's UIKit context: the game thread is the main thread
+(UIKit runs on its own stack via ShimStartUIKitOnFiber, or directly from
+-[NSApplication run]), and a modal wait pumps the main run loop with
+CFRunLoopRunInMode — the same pump -[NSApplication nextEventMatchingMask:...]
+uses — so presenting a sheet never deadlocks the game loop. Every path has a
+fallback: with no view controller to present on, or after a 120 s wait
+timeout, the bridge logs (including the caller's frames, as the old logged
+NSAlert stub did) and returns the classic stub default instead of hanging the
+app.
+
+Debug channel (shim_input, debug only — product behaviour is unaffected):
+pbwrite <utf8...> writes the system clipboard string, pbread reads it back and
+logs content/length, alert <title>|<message> presents a bridged NSAlert, pick
+presents a bridged NSOpenPanel, and alertok / pbdismiss / pickcancel / pickok
+end the surface on screen programmatically (this device cannot inject taps
+into system sheets), so on-device runs can verify each bridge deterministically.
+pickok stages the first file under Documents as the picker selection, so
+runModal returns OK with a real URL.
+
+Boundaries: the bridges are generic macOS API surface — no app names, no
+executable offsets, no private paths; the clipboard bridges text and URLs as
+strings (rich types are out of scope); the save panel cannot pre-name a file
+on iOS; alert/picker waits are capped at 120 s and fall back to the stub
+defaults. On-device verification (clipboard round-trip, alert present/dismiss
+with the caller's return, picker cancel/OK) is recorded per build in the
+private proof log.
+
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`

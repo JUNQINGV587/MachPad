@@ -424,6 +424,51 @@ macOS 的文本输入经由平台文本系统到达应用：文本框成为第�
 `libShim_AppKit` 管线内编译；真机键盘行为（IME 组合、候选栏、焦点切换）必须
 在设备上确认之后，依赖它的应用才算可用。
 
+## 11. 系统集成桥接：剪贴板、弹窗与文件选择器
+
+macOS 应用通过 NSPasteboard（剪贴板）、NSAlert（弹窗）与 NSOpenPanel /
+NSSavePanel（文件选择器）接触系统。AppKit 覆盖层现在把这四者桥接到对应的
+UIKit 实现：
+
+- **NSPasteboard → UIPasteboard** —— +generalPasteboard /
+  +pasteboardWithName:、changeCount（shim 自有计数，每次变更递增）、
+  clearContents、declareTypes:owner:、addTypes:owner:、setString:forType: /
+  stringForType:、types、writeObjects: 与 readObjectsForClasses:options:
+  （NSString / NSURL）。内容按字符串桥接：文本走 UIPasteboard.strings，
+  文件 URL 走其绝对字符串。
+- **NSAlert → UIAlertController** —— messageText / informativeText / alertStyle
+  / icon 保留；addButtonWithTitle: 追加按钮（第一个默认样式，第二个 cancel
+  样式）。runModal 在当前 UI 上下文呈现弹窗并阻塞等待调用方选择，返回
+  NSAlertFirstButtonReturn (1000)、NSAlertSecondButtonReturn (1001)、
+  NSAlertThirdButtonReturn (1002)…；beginSheetModalForWindow:
+  completionHandler: 非阻塞呈现并以同一按钮序号回调。
+- **NSOpenPanel / NSSavePanel → UIDocumentPickerViewController** —— runModal
+  呈现 import 模式选择器，选中返回 NSModalResponseOK (1) 与所选
+  URLs / URL，取消返回 NSModalResponseCancel (0)。allowsMultipleSelection、
+  allowedFileTypes（扩展名尽力映射为 UTI）与 allowedContentTypes 生效；
+  nameFieldStringValue / canCreateDirectories 仅记录并写日志——iOS 选择器
+  不能预命名文件或创建目录，这两项保持尽力而为。
+
+等待逻辑复用 shim 的 UIKit 上下文：游戏线程即主线程（UIKit 经
+ShimStartUIKitOnFiber 跑在独立栈上，或直接由 -[NSApplication run] 进入），
+模态等待用 CFRunLoopRunInMode 泵主运行循环——与 -[NSApplication
+nextEventMatchingMask:...] 用的是同一个泵——因此呈现弹窗不会卡死游戏循环。
+每条路径都有兜底：没有可呈现的视图控制器、或等待超过 120 秒时，桥接写日志
+（含调用方帧栈，与旧的仅日志 NSAlert 桩一致）并返回经典桩默认值，不会挂死
+应用。
+
+调试通道（shim_input，仅调试用——产品行为不受影响）：pbwrite <utf8...> 写
+系统剪贴板字符串，pbread 读回并记录内容/长度，alert <标题>|<内容> 经桥接
+弹出 NSAlert，pick 经桥接弹出 NSOpenPanel；alertok / pbdismiss / pickcancel /
+pickok 以程序方式结束当前屏幕上的弹窗/选择器（本设备无法向系统弹窗注入点按），
+使真机运行能确定性验证每个桥接。pickok 把 Documents 下第一个文件作为选择结果，
+runModal 即返回 OK 与真实 URL。
+
+边界：桥接是通用 macOS API 面——无应用名、无可执行偏移、无私有路径；剪贴板
+按字符串桥接文本与 URL（富类型不在范围）；保存面板在 iOS 上不能预命名文件；
+弹窗/选择器等待上限 120 秒，超时回退桩默认值。真机验证（剪贴板往返、弹窗
+呈现/结束与调用方返回值、选择器取消/选中）按构建记录在私有 proof 日志。
+
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`
