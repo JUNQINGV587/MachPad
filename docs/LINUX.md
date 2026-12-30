@@ -849,6 +849,72 @@ Two new `shim_input` commands (push a file to `Documents/shim_input.txt`):
   rebuild render targets cleanly on `NSWindowDidResizeNotification`, others
   may need their own resize path. The shim provides the notification and the
   live bounds; whether a given engine redraws correctly is engine-specific.
+## 17. Native crash reporting
+
+Converted apps run under iOS, so a fault that used to produce a macOS crash
+report now only leaves the system `.ips` file in the device's crash logs —
+with no shim-side trace of where the fault happened. The shim now adds a
+default crash report on both fault paths: hardware signals and uncaught ObjC
+exceptions. The reporting is generic: it contains no app names, addresses or
+private paths, and it never changes normal execution.
+
+### Signal path (`shim/overrides/libSystem.m`)
+
+A constructor installs a last-resort handler for the six fatal signals
+(`SIGSEGV`, `SIGBUS`, `SIGABRT`, `SIGILL`, `SIGFPE`, `SIGTRAP`) with
+`sigaltstack` + `SA_ONSTACK` + `SA_SIGINFO`, so the handler runs even when the
+fault overflowed the thread stack. Games that install their own handlers keep
+the existing behaviour: the shim's `sigaction` hook still wraps them as
+`ShimFault` (logs, then delegates or falls through to the default action). The
+default handler only fires when no handler was installed. When it does fire it:
+
+* prints one `SHIM CRASH signal N (...) si_addr=... tid=... time=... pc=... lr=...`
+  line to stderr and appends the same to `Documents/shim_crash.log` inside the
+  app container (fixed name; created on first crash only);
+* walks up to 32 frames through the frame-pointer chain and symbolises each
+  with `dladdr` (module basename + relative offset + symbol name);
+* restores `SIG_DFL` and re-raises the signal, so iOS still writes its `.ips`
+  report and the process dies as it should — the crash is never swallowed.
+
+The handler is async-signal-safe by construction: `write(2)` through the real
+libc (the shim's own `open`/`stat`/`dladdr` overrides are bypassed via
+`RealLibc`), no malloc, no locks, no Foundation. A crash inside the handler
+itself is detected and the kernel's default action proceeds. Zero overhead
+when nothing crashes: no file is touched and no behaviour changes.
+
+### Exception path (`shim/overrides/AppKit.m`)
+
+A constructor installs an uncaught-exception handler (`NSSetUncaughtExceptionHandler`)
+that records the exception name, reason and `callStackSymbols` (up to 32
+frames) to stderr and the same `Documents/shim_crash.log`, then chains to the
+previous handler (if any) so nothing is swallowed and any app-installed
+handler still runs. The exception still propagates exactly as before.
+
+### Debug channel
+
+Three `shim_input` commands (needs `Documents/shim_debug.txt`) deliberately
+crash the process to verify the reporting end to end:
+
+| Command | Effect |
+| --- | --- |
+| `crashsegv` | raise `SIGSEGV` (signal path) |
+| `crashabort` | raise `SIGABRT` (signal path) |
+| `crashexc` | throw an uncaught `NSException` (exception path) |
+
+### Relationship to the system `.ips` and limits
+
+* The system `.ips` crash report is still written — the shim restores the
+  default action before re-raising, so nothing is lost; the shim report is
+  additive evidence, not a replacement.
+* `Documents/shim_crash.log` lives in the app container and is appended to;
+  it is diagnostic evidence, not a permanent log — clear it between runs if
+  you want a clean read.
+* Frame walking uses the frame-pointer chain (async-signal-safe); engines
+  compiled without frame pointers may yield fewer frames — the pc/lr pair is
+  always recorded.
+* On-device verification (crashsegv/crashabort/crashexc producing the report
+  lines, the container file and a system `.ips`) is recorded per build in the
+  private proof log.
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`

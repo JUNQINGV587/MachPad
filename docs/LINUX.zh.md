@@ -702,6 +702,62 @@ easy/multi/slist 接口面：
 * 引擎对运行中尺寸变化的反应取决于引擎本身：有的引擎在
   `NSWindowDidResizeNotification` 上干净地重建渲染目标，有的可能需要自己的
   resize 路径。shim 提供通知与实时边界；某个引擎能否正确重绘是引擎特有的。
+## 17. 原生崩溃上报
+
+转换后的应用运行在 iOS 上，过去会产生 macOS 崩溃报告的故障，现在只会在
+设备崩溃日志里留下系统 `.ips` 文件——shim 侧没有任何故障位置痕迹。shim
+现在为两条故障路径都加上默认崩溃报告：硬件信号与未捕获 ObjC 异常。报告
+是通用的：不含应用名、地址或私有路径，也绝不改变正常执行。
+
+### 信号路径（`shim/overrides/libSystem.m`）
+
+构造器为六个致命信号（`SIGSEGV`、`SIGBUS`、`SIGABRT`、`SIGILL`、`SIGFPE`、
+`SIGTRAP`）安装兜底处理器，带 `sigaltstack` + `SA_ONSTACK` + `SA_SIGINFO`，
+即使故障冲破了线程栈也能运行。安装了自己 handlers 的游戏保持现有行为：
+shim 的 `sigaction` 钩子仍把它们包成 `ShimFault`（记录日志，然后委派或
+落到默认动作）。默认处理器只在没有安装任何 handler 时触发。触发时它：
+
+* 向 stderr 打印一行 `SHIM CRASH signal N (...) si_addr=... tid=... time=...
+  pc=... lr=...`，并把同样内容追加到应用容器内的
+  `Documents/shim_crash.log`（固定文件名；只在首次崩溃时创建）；
+* 经帧指针链最多走 32 帧，每帧用 `dladdr` 符号化（模块 basename + 相对
+  偏移 + 符号名）；
+* 恢复 `SIG_DFL` 并重抛信号，让 iOS 仍写它的 `.ips` 报告、进程照常
+  死亡——崩溃绝不吞掉。
+
+处理器按构造就是 async-signal-safe：经真实 libc 的 `write(2)`（shim 自己的
+`open`/`stat`/`dladdr` 覆盖经 `RealLibc` 绕过）、无 malloc、无锁、无
+Foundation。处理器自身崩溃会被检测，内核默认动作照常进行。无崩溃时零
+开销：不碰文件、不改行为。
+
+### 异常路径（`shim/overrides/AppKit.m`）
+
+构造器安装未捕获异常处理器（`NSSetUncaughtExceptionHandler`），把异常
+name、reason 与 `callStackSymbols`（最多 32 帧）记录到 stderr 与同一个
+`Documents/shim_crash.log`，然后转给之前的处理器（若有），所以什么都不
+吞掉、应用安装的处理器照常运行。异常仍按原样传播。
+
+### 调试通道
+
+三个 `shim_input` 命令（需 `Documents/shim_debug.txt`）故意崩溃进程，
+端到端验证报告：
+
+| 命令 | 作用 |
+| --- | --- |
+| `crashsegv` | 触发 `SIGSEGV`（信号路径） |
+| `crashabort` | 触发 `SIGABRT`（信号路径） |
+| `crashexc` | 抛出未捕获 `NSException`（异常路径） |
+
+### 与系统 `.ips` 的关系与限制
+
+* 系统 `.ips` 崩溃报告仍会写——shim 在重抛前恢复默认动作，所以什么都没
+  丢；shim 报告是附加证据，不是替代。
+* `Documents/shim_crash.log` 在应用容器内、追加写；它是诊断证据，不是
+  永久日志——想要干净读取就在运行之间清掉。
+* 帧遍历用帧指针链（async-signal-safe）；不带帧指针编译的引擎可能给出
+  更少帧——pc/lr 对总会记录。
+* 真机验证（crashsegv/crashabort/crashexc 产生报告行、容器文件与系统
+  `.ips`）按构建记录在私有 proof 日志。
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`

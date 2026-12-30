@@ -21,6 +21,7 @@
 #import <signal.h>
 #import <objc/runtime.h>
 #import <sys/ucontext.h>
+#import <time.h>
 #import <unistd.h>
 
 static void *RealLibc(const char *name) {
@@ -1164,3 +1165,148 @@ EXPORT void (*signal(int sig, void (*h)(int)))(int) {
     sigemptyset(&act.sa_mask);
     return sigaction(sig, &act, &old) == 0 ? old.sa_handler : SIG_ERR;
 }
+
+// MARK: Default crash reporting
+// Games often install their own SIGSEGV/SIGBUS handlers (the shim's sigaction hook above
+// wraps them as ShimFault and still lets the fault through). When NO handler is installed,
+// the signal falls through to SIG_DFL silently — the only trace is the system .ips report.
+// The constructor below installs a last-resort handler for the six fatal signals: it prints
+// a shim crash line (signal, si_addr, pc/lr, up to 32 dladdr-symbolised frames) to stderr,
+// appends the same report to Documents/shim_crash.log inside the app container, then restores
+// SIG_DFL and re-raises so iOS still writes its .ips report. A crash is never swallowed and
+// the normal execution path is unchanged: the handler is async-signal-safe (write(2), no
+// malloc/locks), runs on its own signal stack, and does nothing until a fault actually hits.
+static int gShimCrashSig[NSIG];   // 1 where the shim installed the default handler
+
+static const char *ShimSigName(int sig) {
+    switch (sig) {
+    case SIGSEGV: return "SIGSEGV";
+    case SIGBUS: return "SIGBUS";
+    case SIGABRT: return "SIGABRT";
+    case SIGILL: return "SIGILL";
+    case SIGFPE: return "SIGFPE";
+    case SIGTRAP: return "SIGTRAP";
+    default: return "SIG?";
+    }
+}
+
+// Report destination: <app container>/Documents/shim_crash.log (fixed name, append).
+// Resolved lazily at first crash — no filesystem touch during normal operation.
+// HOME is read through the real libc (getenv) so the shim's Redirect never runs
+// inside the handler; NSHomeDirectory() == getenv("HOME") on iOS.
+static void ShimCrashReportPath(char *out, size_t cap) {
+    const char *(*realGetenv)(const char *) = RealLibc("getenv");
+    const char *home = realGetenv ? realGetenv("HOME") : NULL;
+    if (home && home[0]) {
+        snprintf(out, cap, "%s/Documents/shim_crash.log", home);
+        return;
+    }
+    strlcpy(out, "Documents/shim_crash.log", cap);
+}
+
+static void ShimCrashEmit(const char *line) {
+    int (*realWrite)(int, const void *, size_t) = RealLibc("write");
+    int (*realOpen)(const char *, int, ...) = RealLibc("open");
+    int (*realClose)(int) = RealLibc("close");
+    if (!realWrite) return;
+    size_t len = strlen(line);
+    if (len > 0) {
+        if (len > 4096) len = 4096;
+        realWrite(2, line, len);
+    }
+    if (!realOpen || !realClose) return;
+    char path[PATH_MAX];
+    ShimCrashReportPath(path, sizeof path);
+    int fd = realOpen(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    realWrite(fd, line, len);
+    realClose(fd);
+}
+
+// One dladdr-symbolised frame line (module basename + relative offset + symbol).
+static int ShimCrashFrameLine(char *buf, size_t cap, int idx, uintptr_t a) {
+    Dl_info d = {0};
+    int (*realDladdr)(const void *, Dl_info *) = RealLibc("dladdr");
+    if (!realDladdr || !realDladdr((void *)a, &d) || !d.dli_fname) {
+        return snprintf(buf, cap, "  #%d 0x%lx\n", idx, (unsigned long)a);
+    }
+    const char *base = strrchr(d.dli_fname, '/');
+    base = base ? base + 1 : d.dli_fname;
+    return snprintf(buf, cap, "  #%d %s+0x%lx (%s)\n", idx, base,
+                   (unsigned long)(a - (uintptr_t)d.dli_fbase), d.dli_sname ?: "?");
+}
+
+static void ShimDefaultCrash(int sig, siginfo_t *si, void *ctx) {
+    static char inHandler;   // crash inside the crash handler: stop, let the kernel act
+    if (inHandler++) return;
+    ucontext_t *uc = ctx;
+    char line[512];
+    uintptr_t pc = (uintptr_t)arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+    uintptr_t lr = (uintptr_t)arm_thread_state64_get_lr(uc->uc_mcontext->__ss);
+    int tid = (int)pthread_mach_thread_np(pthread_self());
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    snprintf(line, sizeof line, "SHIM CRASH signal %d (%s) si_addr=0x%lx tid=%d time=%lld.%03ld pc=0x%lx lr=0x%lx\n",
+             sig, ShimSigName(sig), (unsigned long)si->si_addr, tid,
+             (long long)ts.tv_sec, ts.tv_nsec / 1000000, (unsigned long)pc, (unsigned long)lr);
+    ShimCrashEmit(line);
+    // Up to 32 frames: the faulting pc/lr, then the frame-pointer chain
+    // (frame-pointer walking is async-signal-safe on arm64; backtrace(3) is
+    // not guaranteed to be and is deliberately not used here). Each frame
+    // record is [saved-lr, saved-fp, ...]: the link register of frame i is
+    // *fp, the next frame's fp is fp[1].
+    // dladdr is called through the real libc pointer so the shim's own dladdr
+    // override (fake exe path) is bypassed.
+    uintptr_t frames[32];
+    int n = 0;
+    frames[n++] = pc;
+    frames[n++] = lr;
+    uintptr_t fp = (uintptr_t)uc->uc_mcontext->__ss.__fp;
+    uintptr_t sp = (uintptr_t)uc->uc_mcontext->__ss.__sp;
+    while (n < 32 && fp > sp && fp < (uintptr_t)-4096) {
+        uintptr_t *chain = (uintptr_t *)fp;
+        uintptr_t nextLink = chain[0];
+        uintptr_t nextFp = chain[1];
+        if (!nextLink) break;
+        frames[n++] = nextLink;
+        if (nextFp <= fp || nextFp > sp) break;   // sanity: chain must move up-stack
+        fp = nextFp;
+    }
+    for (int i = 0; i < n; i++) {
+        char fl[256];
+        ShimCrashFrameLine(fl, sizeof fl, i, frames[i]);
+        ShimCrashEmit(fl);
+    }
+    // Never swallow the crash: restore the default action so the kernel's
+    // default disposition (core/terminating .ips report) runs when the signal
+    // is re-raised — the handler must not stay installed, or the re-raise
+    // would re-enter us and exit silently.
+    struct sigaction dfl = {0};
+    dfl.sa_handler = SIG_DFL;
+    sigemptyset(&dfl.sa_mask);
+    int (*realSigaction)(int, const struct sigaction *, struct sigaction *) = RealLibc("sigaction");
+    if (realSigaction) realSigaction(sig, &dfl, NULL);
+    raise(sig);
+}
+
+__attribute__((constructor)) static void ShimInstallDefaultCrashHandlers(void) {
+    // Own signal stack so a stack-overflow SIGSEGV still reaches the handler.
+    // malloc in a constructor is fine (dyld has finished rebase/bind by then);
+    // the pointer lives for the process lifetime.
+    static char altStack[SIGSTKSZ];
+    stack_t alt = {0};
+    alt.ss_size = sizeof altStack;
+    alt.ss_sp = altStack;
+    sigaltstack(&alt, NULL);   // failure is non-fatal: the handler still runs on the fault stack
+    const int sigs[] = {SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE, SIGTRAP};
+    for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
+        int sig = sigs[i];
+        struct sigaction act = {0};
+        act.sa_sigaction = ShimDefaultCrash;
+        act.sa_flags = SA_SIGINFO | SA_ONSTACK;
+        sigemptyset(&act.sa_mask);
+        struct sigaction prev = {0};
+        if (sigaction(sig, &act, &prev) == 0 && prev.sa_handler == SIG_DFL) gShimCrashSig[sig] = 1;
+    }
+}
+

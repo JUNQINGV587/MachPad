@@ -15,7 +15,7 @@
 #import <mach-o/dyld.h>
 #import <dlfcn.h>
 #import <execinfo.h>
-#import <dlfcn.h>
+#import <signal.h>
 
 @class NSWindow, NSView, NSViewController;
 
@@ -35,6 +35,56 @@ static void shim_atexit(void)
     }
 }
 __attribute__((constructor)) static void shim_install_atexit(void) { atexit(shim_atexit); }
+
+// MARK: Uncaught ObjC exception reporting (card 16a)
+// An uncaught NSException (or an ObjC exception escaping a converted engine's
+// C++ boundary) terminates the process through the system handler, which only
+// writes the system .ips. The shim installs its own handler that logs the
+// exception name/reason and the call stack to stderr plus the same
+// Documents/shim_crash.log the signal path writes, then chains to the previous
+// handler so existing behaviour (and any app-installed handler) is preserved.
+// Normal execution is untouched: the handler only runs when an exception is
+// actually uncaught, and it never changes the exception's propagation.
+static NSUncaughtExceptionHandler *gShimPrevUncaughtHandler;
+
+static void ShimWriteCrashReport(NSString *text) {
+    // Same report file as the signal handler (libSystem.m) so all shim crash
+    // evidence lands in one place inside the app container.
+    NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/shim_crash.log"];
+    NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data.length) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:[path stringByDeletingLastPathComponent]]) {
+        [fm createDirectoryAtPath:[path stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+    }
+    if (![fm fileExistsAtPath:path]) [data writeToFile:path atomically:NO];
+    else {
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (fh) { [fh seekToEndOfFile]; [fh writeData:data]; [fh closeFile]; }
+    }
+}
+
+static void ShimUncaughtExceptionHandler(NSException *exc) {
+    NSString *name = exc.name ?: @"NSException";
+    NSString *reason = exc.reason ?: @"(no reason)";
+    NSArray<NSString *> *symbols = [exc callStackSymbols] ?: @[];
+    NSString *header = [NSString stringWithFormat:@"SHIM UNCAUGHT EXCEPTION %@: %@\n", name, reason];
+    NSMutableString *body = [NSMutableString stringWithString:header];
+    for (NSUInteger i = 0; i < symbols.count && i < 32; i++)
+        [body appendFormat:@"  #%lu %@\n", (unsigned long)i, symbols[i]];
+    fputs(header.UTF8String, stderr);
+    for (NSUInteger i = 0; i < symbols.count && i < 32; i++)
+        fputs([symbols[i] UTF8String], stderr);
+    fflush(stderr);
+    ShimWriteCrashReport(body);
+    // Chain to the previous handler (if any) so nothing is swallowed.
+    if (gShimPrevUncaughtHandler) gShimPrevUncaughtHandler(exc);
+}
+
+__attribute__((constructor)) static void ShimInstallUncaughtExceptionHandler(void) {
+    gShimPrevUncaughtHandler = NSGetUncaughtExceptionHandler();
+    NSSetUncaughtExceptionHandler(ShimUncaughtExceptionHandler);
+}
 
 __attribute__((visibility("default"))) id NSApp = nil;
 __attribute__((visibility("default"))) NSString *const NSApplicationDidFinishLaunchingNotification = @"NSApplicationDidFinishLaunchingNotification";
@@ -1848,6 +1898,24 @@ static void ShimPollInputFile(void) {
             // Debug channel: rumble [low] [high] [ms] / rumble stop — native
             // haptics bridge (libShim_ForceFeedback). Debug only.
             ShimRumbleDebugOp(raw);
+        } else if ([p[0] isEqualToString:@"crashsegv"] || [p[0] isEqualToString:@"crashabort"] ||
+                   [p[0] isEqualToString:@"crashexc"]) {
+            // Debug channel (card 16a): deliberately crash the process to verify
+            // the shim crash reporting end to end. crashsegv raises SIGSEGV,
+            // crashabort raises SIGABRT (the shim handler logs and re-raises so
+            // the system .ips is still written), crashexc throws an uncaught
+            // NSException through the shim uncaught-exception handler. Debug
+            // only — a normal run never triggers these.
+            if ([p[0] isEqualToString:@"crashsegv"]) {
+                SHIMLog(@"SHIM crash test: raising SIGSEGV");
+                raise(SIGSEGV);
+            } else if ([p[0] isEqualToString:@"crashabort"]) {
+                SHIMLog(@"SHIM crash test: raising SIGABRT");
+                raise(SIGABRT);
+            } else {
+                SHIMLog(@"SHIM crash test: throwing uncaught NSException");
+                [NSException raise:@"ShimCrashTest" format:@"shim_input crashexc debug command"];
+            }
         }
     }
 }
