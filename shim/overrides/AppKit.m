@@ -1910,10 +1910,25 @@ static void ShimVpadWatch(void) {
     [NSRunLoop.mainRunLoop addTimer:gShimVpadSyncTimer forMode:NSRunLoopCommonModes];
 }
 
+// Per-app switch. Absent => default follows the input mode: an app with native touch
+// input (SHIMTouchPointer) must not get an on-screen gamepad by default; apps driven
+// only through translated mouse/keyboard keep the screen pad. Explicit "0"/"1" wins.
+static BOOL ShimVpadEnabled(void) {
+    static int cached = -1;
+    if (cached >= 0) return cached != 0;
+    id v = [NSBundle.mainBundle objectForInfoDictionaryKey:@"SHIMVirtualPad"];
+    if ([v isKindOfClass:NSNumber.class]) return cached = [(NSNumber *)v boolValue];
+    if ([v isKindOfClass:NSString.class] && [(NSString *)v length] > 0) {
+        NSString *s = (NSString *)v;
+        if ([s isEqualToString:@"0"] || [s caseInsensitiveCompare:@"no"] == NSOrderedSame) return cached = 0;
+        if ([s isEqualToString:@"1"] || [s caseInsensitiveCompare:@"yes"] == NSOrderedSame) return cached = 1;
+    }
+    return cached = ShimTouchPointerMode() ? 0 : 1;
+}
+
 static void ShimVpadInstall(void) {
     if (gShimVpadOverlay || !gRootVC) return;
-    id v = [NSBundle.mainBundle objectForInfoDictionaryKey:@"SHIMVirtualPad"];
-    if ([v isKindOfClass:[NSString class]] && [(NSString *)v isEqualToString:@"0"]) return;
+    if (!ShimVpadEnabled()) return;
     ShimVpadWatch();
     if (ShimVpadHasRealController()) return;   // a real controller is present: keep the screen clear
     CGRect b = gRootVC.view.bounds;
