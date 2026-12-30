@@ -1283,6 +1283,11 @@ static void ShimDebugTextInputOp(NSString *op, NSString *body);
 // too; the debug channel routes their commands through this entry point.
 static void ShimSystemIntegrationOp(NSString *cmd, NSString *body);
 
+// Game-services bridge (Game Center achievements / cloud storage) lives in
+// AppKit_GameServices.m (same dylib); the shim_input commands below route
+// ach/achstatus/cloudput/cloudget/clouddel to it.
+void ShimGameServicesDebugOp(NSString *cmd, NSString *body);
+
 // MARK: Scripted input (debug channel)
 // We push a file into the app container at Documents/shim_input.txt with lines
 //   click <fx> <fy>     (fractions of the window, origin top-left)
@@ -1343,6 +1348,9 @@ static void ShimPollInputFile(void) {
                 ShimSystemIntegrationOp(p[0], nil);
             } else if ([p[0] isEqualToString:@"rumble"]) {
                 ShimRumbleDebugOp(raw);
+            } else if ([p[0] isEqualToString:@"achstatus"]) {
+                // Game Center / cloud availability + degradation reasons.
+                ShimGameServicesDebugOp(@"achstatus", nil);
             }
             continue;
         }
@@ -1370,6 +1378,19 @@ static void ShimPollInputFile(void) {
                 if (!fn) { SHIMLog(@"SHIM httppost: curl bridge unavailable"); return; }
                 fn(@"httppost", url, body);
             });
+        } else if ([p[0] isEqualToString:@"ach"] && p.count >= 2) {
+            // Debug channel: report an achievement id through the bridge.
+            ShimGameServicesDebugOp(@"ach", p[1]);
+        } else if ([p[0] isEqualToString:@"cloudput"] && p.count >= 3) {
+            // Debug channel: cloudput <key> <value...>; value may contain spaces.
+            NSRange s1 = [raw rangeOfString:@" "];
+            NSString *rest = s1.location == NSNotFound ? @"" : [raw substringFromIndex:s1.location + 1];
+            NSRange s2 = [rest rangeOfString:@" "];
+            NSString *value = s2.location == NSNotFound ? @"" : [rest substringFromIndex:s2.location + 1];
+            ShimGameServicesDebugOp(@"cloudput", [NSString stringWithFormat:@"%@ %@", p[1], value]);
+        } else if (([p[0] isEqualToString:@"cloudget"] || [p[0] isEqualToString:@"clouddel"]) && p.count >= 2) {
+            // Debug channel: read / remove one cloud-storage key.
+            ShimGameServicesDebugOp([p[0] isEqualToString:@"cloudget"] ? @"cloudget" : @"clouddel", p[1]);
         } else if ([p[0] isEqualToString:@"click"] && p.count >= 3) {
             CGPoint pt = CGPointMake(p[1].doubleValue * sz.width * scale, (1.0 - p[2].doubleValue) * sz.height * scale);
             ShimPostMouse(NSEventTypeMouseMoved, pt, w);

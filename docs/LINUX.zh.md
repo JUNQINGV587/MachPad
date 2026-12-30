@@ -597,6 +597,49 @@ easy/multi/slist 接口面：
 边界：通用 libcurl 接口面——无应用名、无硬编码地址或凭据、不记录敏感
 内容；重定向跟随以 NSURLSession 行为为准（公共 API 不提供拒绝跟随的
 手段），cookie/FTP/SMTP 选项接受但不复现。
+## 15. 游戏服务桥：成就与云存档
+
+把进度绑在平台服务上的游戏（Game Center 成就、iCloud 云存档）在服务缺失时
+往往直接不可用。游戏服务桥让这类路径离线也能走通，并在平台能力确实缺失时
+优雅降级。
+
+### 桥接做什么
+
+* `shim/overrides/AppKit_GameServices.m`（与其余 `AppKit_*.m` 一样编入
+  `libShim_AppKit.dylib`）暴露一组 C 接口（`ShimGS_*`）：成就上报/清除/查询/
+  进度，云存档 put/get/del/exists/size/list。GameKit 用 `dlopen` 运行时加载、
+  绝不链接，shim 的依赖集合（rebuild-shim 门禁的 deps 检查）因此不变；桥接
+  也不定义任何 Objective-C 类，门禁的导出类集合比较保持平稳。云后端是
+  `NSUbiquitousKeyValueStore`（Foundation 自带），兜底是 `Documents/cloudsave/`
+  目录。
+* `shim/steam/steam_api_stub.c` 把 `STEAMUSERSTATS_INTERFACE_VERSION012`
+  （引擎实际请求的版本——已在游戏二进制中按字符串核实）与 `...013`、以及
+  `STEAMREMOTESTORAGE_INTERFACE_VERSION001` 映射到 vtable：逐个记录被调用的
+  槽位并经 `dlsym(RTLD_DEFAULT, ...)` 路由到桥接。槽位索引按 Steamworks SDK
+  头文件声明顺序推断（未经真实客户端验证），逐槽日志可供真机运行确认或
+  纠正映射；不确定的槽保持零桩。
+
+### 降级策略与 entitlement 边界
+
+桥接全部运行时探测：GameKit 类/选择器缺失、本地玩家未认证、键值存储抛异常，
+都意味着"不可用"——此时各入口返回失败码、按去重原因各记一次日志，引擎保持
+原有离线行为（桥接缺席时 steam 桩返回原零桩结果）。两条平台边界要写明：
+
+* **Game Center** 需要 `com.apple.developer.game-center` entitlement。
+  免费/个人签名 profile 不带它，此类 profile 上本地玩家永远无法认证，成就
+  保持未上报——桥接会如实记录，而不是伪造成功。
+* **iCloud 键值存储**需要 iCloud/ubiquity 容器 entitlement。缺失时
+  `NSUbiquitousKeyValueStore` 仍可作为本地存储工作（数据留在应用容器内）但
+  永不同步；状态行会注明。若存储直接抛异常，桥接回退 `Documents/cloudsave/`。
+
+这里不伪造任何服务：无令牌、无假玩家、无虚构同步。仅面向用户拥有的游戏，
+且桥接是通用的——不含应用名、地址或凭据。
+
+调试通道（shim_input，需 `Documents/shim_debug.txt`）：`ach <id>` 上报成就；
+`achstatus` 打印 GameKit 可用性/认证状态/云后端与原因；`cloudput <key> <value>`
+写一个云存储键；`cloudget <key>` 读回（日志含大小与截断预览）；`clouddel <key>`
+删除一个键。
+
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`

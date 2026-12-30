@@ -18,6 +18,7 @@
 #include <time.h>
 #include <sys/stat.h>
 #include <pthread.h>
+#include <dlfcn.h>
 
 #define VT_SLOTS 256 /* every interface gets an over-sized zero vtable */
 
@@ -237,6 +238,271 @@ static uintptr_t input_si_connected(void *self, uint64_t *out)
 static uintptr_t input_si_handle(void *self, const char *name)
 { (void)self; return (uintptr_t)(0x200 | (ctrl_name_hash(name) & 0xFF)); }
 
+/* --- Game-services bridge routing (achievements / cloud storage) ---
+ *
+ * The bridge lives in the AppKit shim dylib (shim/overrides/AppKit_GameServices.m,
+ * exported as ShimGS_* symbols). We resolve it at call time via dlsym(RTLD_DEFAULT)
+ * - the same pattern the shim itself uses for its cross-dylib debug ops - so this
+ * stub keeps its libSystem-only link dependency set (no new LC_LOAD_DYLIB). When the
+ * bridge is absent (AppKit shim not loaded, or symbol missing) every slot below
+ * keeps its original zero-stub result and the degradation is logged once.
+ *
+ * Slot indices for ISteamUserStats / ISteamRemoteStorage are INFERRED from the
+ * Steamworks SDK header declaration order (steam_api_steamuserstats.h and the
+ * remote-storage header); they were not verified against a live Steam client.
+ * Every call is logged (slot= name=) so a device run can confirm or correct the
+ * mapping; slots we are not confident about stay zero_stub. Stats have no
+ * Game Center counterpart, so stat slots only log (they never change behaviour).
+ *
+ * The engine in the wild requests STEAMUSERSTATS_INTERFACE_VERSION012 (string
+ * verified inside the game binary); 013 is mapped for newer builds. Both share
+ * one vtable: the 012->013 delta is additive and does not touch the answered
+ * slots. No binary in the current package references STEAMREMOTESTORAGE_*
+ * (verified), so that vtable is dormant here; it exists so a cloud-capable
+ * build can route file ops to the bridge.
+ */
+static void *gs_sym(const char *name) { return dlsym(RTLD_DEFAULT, name); }
+
+static int gs_unavailable_logged;
+static int gs_missing_log(void)
+{
+    if (!gs_unavailable_logged++)
+        fprintf(stderr, "SHIM steam: game-services bridge unavailable; keeping "
+                "zero-stub behaviour (load a shim dylib exporting ShimGS_*)\n");
+    return 0;
+}
+
+/* Local unlock cache (SetAchievement adds, GetAchievement reads). Bounded. */
+#define GS_CACHE_MAX 64
+static char gs_cache[GS_CACHE_MAX][64];
+static int gs_cache_count;
+
+static int gs_cache_add(const char *name)
+{
+    int i;
+    for (i = 0; i < gs_cache_count; i++)
+        if (strcmp(gs_cache[i], name) == 0) return 0;
+    if (gs_cache_count < GS_CACHE_MAX) {
+        strncpy(gs_cache[gs_cache_count], name, 63);
+        gs_cache[gs_cache_count][63] = 0;
+        gs_cache_count++;
+    }
+    return 1;
+}
+static int gs_cache_has(const char *name)
+{
+    int i;
+    for (i = 0; i < gs_cache_count; i++)
+        if (strcmp(gs_cache[i], name) == 0) return 1;
+    return 0;
+}
+static void gs_cache_remove(const char *name)
+{
+    int i;
+    for (i = 0; i < gs_cache_count; i++)
+        if (strcmp(gs_cache[i], name) == 0) {
+            gs_cache_count--;
+            memmove(&gs_cache[i], &gs_cache[i + 1],
+                    (gs_cache_count - i) * sizeof(gs_cache[0]));
+            return;
+        }
+}
+
+/* Plausible user-space pointer check (same shape as the controller logger). */
+static int gs_ptr_ok(uintptr_t p)
+{
+    return p > 0x100000UL && p < 0x10000000000UL;
+}
+
+/* Log the first call of each slot (per table), with the name string when a1
+ * looks like one. Names are deduped across the whole stub. */
+static int us_slot_seen[VT_SLOTS];
+static int rs_slot_seen[VT_SLOTS];
+static char gs_seen_names[32][64];
+static int gs_seen_name_count;
+
+static void gs_log_slot(int table, int slot, uintptr_t a0, uintptr_t a1)
+{
+    int *seen = table == 0 ? us_slot_seen : rs_slot_seen;
+    const char *tag = table == 0 ? "userstats" : "remotestorage";
+    char buf[64];
+    int n = 0;
+    if (slot < 0 || slot >= VT_SLOTS || seen[slot]++) return;
+    if (gs_ptr_ok(a1)) {
+        const char *s = (const char *)a1;
+        while (n < 63 && s[n] >= 0x20 && s[n] < 0x7f) { buf[n] = s[n]; n++; }
+        buf[n] = 0;
+    }
+    if (n > 0) {
+        int i, fresh = 1;
+        for (i = 0; i < gs_seen_name_count; i++)
+            if (strcmp(gs_seen_names[i], buf) == 0) { fresh = 0; break; }
+        if (fresh && gs_seen_name_count < 32) {
+            strncpy(gs_seen_names[gs_seen_name_count], buf, 63);
+            gs_seen_names[gs_seen_name_count][63] = 0;
+            gs_seen_name_count++;
+        }
+        fprintf(stderr, "SHIM steam: %s slot=%d name=%s\n", tag, slot, buf);
+        return;
+    }
+    fprintf(stderr, "SHIM steam: %s slot=%d this=0x%lx a1=0x%lx\n",
+            tag, slot, (unsigned long)a0, (unsigned long)a1);
+}
+
+/* --- ISteamUserStats slots (inferred layout; see the routing note above) --- */
+
+/* Slot 0 RequestCurrentStats: always 0. The engine tolerates a failed request
+ * today (verified: achievements UI opens and reports 0/0); answering 1 without
+ * the UserStatsReceived_t callback the engine then waits for could change its
+ * flow, so we keep the original offline behaviour. */
+static uint64_t us_request_current(void *self)
+{ (void)self; gs_log_slot(0, 0, 0, 0); return 0; }
+
+/* Slots 1-6 (GetStat/SetStat int+float, avg-rate pair): log only, always the
+ * zero-stub result. Stats live on the Steam server; there is no local or
+ * Game Center store for them, and inventing values would change offline
+ * behaviour. The slot log shows which stats a game actually touches. */
+#define US_STAT_FN(n) \
+static uint64_t us_stat_##n(void *self, uintptr_t a1, uintptr_t a2, uintptr_t a3) { \
+    (void)self; (void)a2; (void)a3; gs_log_slot(0, n, (uintptr_t)self, a1); return 0; }
+US_STAT_FN(1) US_STAT_FN(2) US_STAT_FN(3) US_STAT_FN(4) US_STAT_FN(5) US_STAT_FN(6)
+
+/* Slot 7 GetAchievement(const char*, bool*): the bridge cannot query Game
+ * Center per-achievement without loading the whole list, so it answers
+ * "unknown" and we serve the local unlock cache. Bridge absent -> zero stub. */
+static uint64_t us_get_achievement(void *self, const char *name, uint8_t *out)
+{
+    gs_log_slot(0, 7, (uintptr_t)self, (uintptr_t)name);
+    int (*getfn)(const char *, int *) = gs_sym("ShimGS_GetAchievement");
+    if (!getfn) return (uint64_t)gs_missing_log();
+    if (!name || !gs_ptr_ok((uintptr_t)name)) return 0;
+    int achieved = 0;
+    if (getfn(name, &achieved) != 0) {          /* bridge answered (not unknown) */
+        if (out && gs_ptr_ok((uintptr_t)out)) *out = achieved ? 1 : 0;
+        return 1;
+    }
+    if (out && gs_ptr_ok((uintptr_t)out)) *out = gs_cache_has(name) ? 1 : 0;
+    return 1;
+}
+
+/* Slot 8 SetAchievement(const char*): cache + route to the bridge. */
+static uint64_t us_set_achievement(void *self, const char *name)
+{
+    gs_log_slot(0, 8, (uintptr_t)self, (uintptr_t)name);
+    int (*fn)(const char *) = gs_sym("ShimGS_ReportAchievement");
+    if (!fn) return (uint64_t)gs_missing_log();
+    if (!name || !gs_ptr_ok((uintptr_t)name)) return 0;
+    if (fn(name)) { gs_cache_add(name); return 1; }
+    return 0;
+}
+
+/* Slot 9 ClearAchievement(const char*): local cache clear; Game Center itself
+ * has no revoke API (the bridge logs that once). */
+static uint64_t us_clear_achievement(void *self, const char *name)
+{
+    gs_log_slot(0, 9, (uintptr_t)self, (uintptr_t)name);
+    int (*fn)(const char *) = gs_sym("ShimGS_ClearAchievement");
+    if (!fn) return (uint64_t)gs_missing_log();
+    if (!name || !gs_ptr_ok((uintptr_t)name)) return 0;
+    fn(name);
+    gs_cache_remove(name);
+    return 1;
+}
+
+/* Slot 10 IndicateAchievementProgress(const char*, uint32 cur, uint32 max). */
+static uint64_t us_indicate_progress(void *self, const char *name,
+                                     uint32_t cur, uint32_t max)
+{
+    gs_log_slot(0, 10, (uintptr_t)self, (uintptr_t)name);
+    int (*fn)(const char *, unsigned, unsigned) = gs_sym("ShimGS_IndicateProgress");
+    if (!fn) return (uint64_t)gs_missing_log();
+    if (!name || !gs_ptr_ok((uintptr_t)name)) return 0;
+    return fn(name, cur, max) ? 1 : 0;
+}
+
+/* --- ISteamRemoteStorage slots (inferred layout; dormant for packages that
+ * never request this interface). Every op routes to the cloud bridge; absent
+ * bridge -> zero-stub result. */
+static uint64_t rs_get_quota(void *self, uint32_t *out)
+{
+    gs_log_slot(1, 0, (uintptr_t)self, 0);
+    const char *(*bfn)(void) = gs_sym("ShimGS_CloudBackend");
+    if (!bfn) return (uint64_t)gs_missing_log();
+    if (out && gs_ptr_ok((uintptr_t)out)) *out = 1048576; /* conservative cap */
+    return 1;
+}
+static uint64_t rs_file_write(void *self, const char *name, const void *data, int32_t len)
+{
+    gs_log_slot(1, 1, (uintptr_t)self, (uintptr_t)name);
+    int (*fn)(const char *, const void *, size_t) = gs_sym("ShimGS_CloudPut");
+    if (!fn) return (uint64_t)gs_missing_log();
+    if (!name || !gs_ptr_ok((uintptr_t)name) || !data || len < 0) return 0;
+    return fn(name, data, (size_t)len) ? 1 : 0;
+}
+static uint64_t rs_file_read(void *self, const char *name, void *buf, int32_t want)
+{
+    gs_log_slot(1, 2, (uintptr_t)self, (uintptr_t)name);
+    int (*fn)(const char *, void *, size_t, size_t *) = gs_sym("ShimGS_CloudGet");
+    size_t len = 0;
+    int r;
+    if (!fn) return (uint64_t)gs_missing_log();
+    if (!name || !gs_ptr_ok((uintptr_t)name) || !buf || want <= 0) return 0;
+    r = fn(name, buf, (size_t)want, &len);
+    return (uint64_t)(r == 1 || r == 2 ? (int32_t)len : 0);
+}
+static uint64_t rs_file_forget(void *self, const char *name)
+{
+    gs_log_slot(1, 3, (uintptr_t)self, (uintptr_t)name);
+    int (*fn)(const char *) = gs_sym("ShimGS_CloudDel");
+    if (!fn) return (uint64_t)gs_missing_log();
+    if (!name || !gs_ptr_ok((uintptr_t)name)) return 0;
+    return fn(name) ? 1 : 0;
+}
+static uint64_t rs_file_delete(void *self, const char *name)
+{
+    gs_log_slot(1, 4, (uintptr_t)self, (uintptr_t)name);
+    int (*fn)(const char *) = gs_sym("ShimGS_CloudDel");
+    if (!fn) return (uint64_t)gs_missing_log();
+    if (!name || !gs_ptr_ok((uintptr_t)name)) return 0;
+    return fn(name) ? 1 : 0;
+}
+static uint64_t rs_file_exists(void *self, const char *name)
+{
+    gs_log_slot(1, 5, (uintptr_t)self, (uintptr_t)name);
+    int (*fn)(const char *) = gs_sym("ShimGS_CloudExists");
+    if (!fn) return (uint64_t)gs_missing_log();
+    if (!name || !gs_ptr_ok((uintptr_t)name)) return 0;
+    return fn(name) ? 1 : 0;
+}
+static uint64_t rs_get_file_size(void *self, const char *name)
+{
+    gs_log_slot(1, 6, (uintptr_t)self, (uintptr_t)name);
+    long long (*fn)(const char *) = gs_sym("ShimGS_CloudSize");
+    long long n;
+    if (!fn) return (uint64_t)gs_missing_log();
+    if (!name || !gs_ptr_ok((uintptr_t)name)) return 0;
+    n = fn(name);
+    return n > 0 ? (uint64_t)n : 0;
+}
+static uint64_t rs_cloud_enabled_account(void *self)
+{
+    gs_log_slot(1, 9, (uintptr_t)self, 0);
+    const char *(*fn)(void) = gs_sym("ShimGS_CloudBackend");
+    const char *b;
+    if (!fn) return (uint64_t)gs_missing_log();
+    b = fn();
+    return (b && strcmp(b, "kvs") == 0) ? 1 : 0;
+}
+static uint64_t rs_cloud_enabled_app(void *self)
+{
+    gs_log_slot(1, 10, (uintptr_t)self, 0);
+    const char *(*fn)(void) = gs_sym("ShimGS_CloudBackend");
+    const char *b;
+    if (!fn) return (uint64_t)gs_missing_log();
+    b = fn();
+    return (b && strcmp(b, "kvs") == 0) ? 1 : 0;
+}
+
 /* Non-const vtables, filled by the constructor below. */
 static uintptr_t vt_default[VT_SLOTS];
 static uintptr_t vt_user[VT_SLOTS];
@@ -244,6 +510,8 @@ static uintptr_t vt_friends[VT_SLOTS];
 static uintptr_t vt_utils[VT_SLOTS];
 static uintptr_t vt_apps[VT_SLOTS];
 static uintptr_t vt_input[VT_SLOTS];
+static uintptr_t vt_userstats[VT_SLOTS];
+static uintptr_t vt_remotestorage[VT_SLOTS];
 
 __attribute__((constructor))
 static void steam_stub_init(void)
@@ -256,6 +524,8 @@ static void steam_stub_init(void)
         vt_utils[i] = (uintptr_t)zero_stub;
         vt_apps[i] = (uintptr_t)zero_stub;
         vt_input[i] = (uintptr_t)zero_stub;
+        vt_userstats[i] = (uintptr_t)zero_stub;
+        vt_remotestorage[i] = (uintptr_t)zero_stub;
     }
     /* SteamUser023: 1=BLoggedOn, 2=GetSteamID, 3=GetPlayerSteamLevel */
     vt_user[1] = (uintptr_t)user_blogged_on;
@@ -306,6 +576,30 @@ static void steam_stub_init(void)
         vt_ctrl[30] = (uintptr_t)ctrl_fn_30; vt_ctrl[31] = (uintptr_t)ctrl_fn_31;
         vt_ctrl[32] = (uintptr_t)ctrl_fn_32; vt_ctrl[33] = (uintptr_t)ctrl_fn_33;
     }
+    /* ISteamUserStats (inferred v013 layout - see the routing note above; every
+     * call is logged so device runs can confirm/correct the slot mapping). */
+    vt_userstats[0] = (uintptr_t)us_request_current;
+    vt_userstats[1] = (uintptr_t)us_stat_1;
+    vt_userstats[2] = (uintptr_t)us_stat_2;
+    vt_userstats[3] = (uintptr_t)us_stat_3;
+    vt_userstats[4] = (uintptr_t)us_stat_4;
+    vt_userstats[5] = (uintptr_t)us_stat_5;
+    vt_userstats[6] = (uintptr_t)us_stat_6;
+    vt_userstats[7] = (uintptr_t)us_get_achievement;
+    vt_userstats[8] = (uintptr_t)us_set_achievement;
+    vt_userstats[9] = (uintptr_t)us_clear_achievement;
+    vt_userstats[10] = (uintptr_t)us_indicate_progress;
+    /* ISteamRemoteStorage (inferred v001 layout; dormant unless a package
+     * requests the interface). */
+    vt_remotestorage[0] = (uintptr_t)rs_get_quota;
+    vt_remotestorage[1] = (uintptr_t)rs_file_write;
+    vt_remotestorage[2] = (uintptr_t)rs_file_read;
+    vt_remotestorage[3] = (uintptr_t)rs_file_forget;
+    vt_remotestorage[4] = (uintptr_t)rs_file_delete;
+    vt_remotestorage[5] = (uintptr_t)rs_file_exists;
+    vt_remotestorage[6] = (uintptr_t)rs_get_file_size;
+    vt_remotestorage[9] = (uintptr_t)rs_cloud_enabled_account;
+    vt_remotestorage[10] = (uintptr_t)rs_cloud_enabled_app;
     fprintf(stderr, "SHIM steam: stub loaded (offline)\n");
 }
 
@@ -325,7 +619,11 @@ static const struct steam_iface steam_ifaces[] = {
     { "STEAMUGC_INTERFACE_VERSION021", vt_default },
     { "SteamInput006", vt_input },
     { "SteamController008", vt_ctrl },
-    { "STEAMUSERSTATS_INTERFACE_VERSION013", vt_default },
+    /* The engine in the wild requests 012 (string verified in the game binary);
+     * 013 is mapped for newer builds. Both share vt_userstats. */
+    { "STEAMUSERSTATS_INTERFACE_VERSION012", vt_userstats },
+    { "STEAMUSERSTATS_INTERFACE_VERSION013", vt_userstats },
+    { "STEAMREMOTESTORAGE_INTERFACE_VERSION001", vt_remotestorage },
 };
 
 /* Log each version string at most once (no console spam). */

@@ -45,7 +45,7 @@ DIRS = {
     "tools-linux": os.path.join(TOOLS, "shim", "overrides"),
 }
 APPKIT = "AppKit.m"
-APPKIT_FILES = ["AppKit.m", "AppKit_Flat.m", "AppKit_RuntimeHooks.m", "AppKit_Stats.m"]
+APPKIT_FILES = ["AppKit.m", "AppKit_Flat.m", "AppKit_GameServices.m", "AppKit_RuntimeHooks.m", "AppKit_Stats.m"]
 
 # Generic behaviour markers the bridge must carry (app-agnostic API names).
 MARKERS = [

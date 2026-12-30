@@ -715,6 +715,64 @@ Boundaries: generic libcurl surface — no app names, no hardcoded addresses or
 credentials, nothing sensitive logged; redirect following follows NSURLSession
 (the public API offers no way to refuse them), and cookie/FTP/SMTP knobs are
 accepted but not reproduced.
+## 15. Game services bridge: achievements & cloud storage
+
+Games that gate progression behind a platform service (Game Center
+achievements, iCloud cloud saves) usually fail closed when the service is
+missing. The game-services bridge keeps such paths alive offline and degrades
+gracefully when the platform piece is genuinely unavailable.
+
+### What the bridge does
+
+* `shim/overrides/AppKit_GameServices.m` (compiled into `libShim_AppKit.dylib`
+  like the other `AppKit_*.m` overrides) exposes a small C API (`ShimGS_*`):
+  achievement report/clear/get/progress and cloud put/get/del/exists/size/list.
+  GameKit is loaded with `dlopen` at runtime - never linked - so the shim's
+  dependency set (and the rebuild-shim gate's deps check) is unchanged; the
+  bridge also defines no Objective-C classes, keeping the gate's exported-class
+  comparison stable. The cloud backend is `NSUbiquitousKeyValueStore` (already
+  in Foundation) with a `Documents/cloudsave/` directory fallback.
+* `shim/steam/steam_api_stub.c` maps `STEAMUSERSTATS_INTERFACE_VERSION012`
+  (the version engines actually request - verified by string in the game
+  binary) and `...013`, plus `STEAMREMOTESTORAGE_INTERFACE_VERSION001`, to
+  vtables that log every answered slot and route it to the bridge through
+  `dlsym(RTLD_DEFAULT, ...)`. Slot indices follow the Steamworks SDK header
+  declaration order (inference, not verified against a live client); the
+  per-slot log lets a device run confirm or correct the mapping. Uncertain
+  slots stay zero stubs.
+
+### Degradation policy and entitlement boundary
+
+The bridge probes everything at runtime: missing GameKit classes/selectors,
+an unauthenticated local player, or a key-value store that raises all mean
+"unavailable" - each entry point then returns a failure code, logs the reason
+once per distinct reason, and the engine keeps its previous offline behaviour
+(the steam stub returns the original zero-stub result when the bridge is
+absent). Two platform boundaries are worth stating explicitly:
+
+* **Game Center** needs the `com.apple.developer.game-center` entitlement.
+  Free/personal signing profiles do not carry it, so on such profiles the
+  local player never authenticates and achievements stay unreported - the
+  bridge logs this instead of faking success.
+* **iCloud key-value store** needs the iCloud/ubiquity containers entitlement.
+  Without it `NSUbiquitousKeyValueStore` still works as a local store (data
+  persists in the app container) but never syncs; the status line says so.
+  If the store raises, the bridge falls back to `Documents/cloudsave/`.
+
+Nothing here fabricates a service: no token, no fake player, no invented
+sync. Only games the user owns are targeted, and the bridge is generic - it
+contains no app names, addresses or credentials.
+
+Debug channel (shim_input, needs `Documents/shim_debug.txt`):
+
+| Command | Effect |
+| --- | --- |
+| `ach <id>` | report an achievement id through the bridge |
+| `achstatus` | log GameKit availability, auth state, cloud backend and reasons |
+| `cloudput <key> <value>` | write one cloud-storage key |
+| `cloudget <key>` | read one key back (size + truncated preview in the log) |
+| `clouddel <key>` | remove one key |
+
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`
