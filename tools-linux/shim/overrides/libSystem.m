@@ -831,7 +831,20 @@ static const char *RedirectOnly(const char *path, char *buf, size_t size) {
         const ShimRedirect *r = &gShimCfg.redirects[i];
         const char *hit = strcasestr(path, r->key);
         if (!hit) continue;
-        snprintf(buf, size, "%s/%s%s", ShimHome(), r->value, hit + strlen(r->key));
+        const char *rest = hit + strlen(r->key);
+        // A virtual-root prefix may already be followed by a fully resolved absolute
+        // path (the engine built it from a root this chain already rewrote). When that
+        // suffix is a real path on disk, honour it as-is instead of re-prefixing it --
+        // re-prefixing would double the container root and the load would fail.
+        if (rest[0] == '/') {
+            static int (*realAccess)(const char *, int);
+            if (!realAccess) realAccess = RealLibc("access");
+            if (realAccess && realAccess(rest, F_OK) == 0) {
+                strlcpy(buf, rest, size);
+                return buf;
+            }
+        }
+        snprintf(buf, size, "%s/%s%s", ShimHome(), r->value, rest);
         return buf;
     }
     return VirtualRootMap(path, buf, size);
