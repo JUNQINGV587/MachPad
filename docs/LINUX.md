@@ -1016,20 +1016,26 @@ re-enters its own entry. NULL or empty paths pass through untouched; the rewritt
 in a thread-local buffer so concurrent loads on different threads do not collide. Paths the
 redirects do not recognise are passed through unchanged, so system-library loads are unaffected.
 
-When the redirected path fails to load (the loader rejects it -- on iOS a copy that lives
-outside the signed bundle fails code-signature validation even when it is correctly
-signed), the interposed entry falls back to the bundle-internal copy: it takes the
-basename of the redirected path and tries `<bundle>/Frameworks/<basename>` first, then
+When a load fails, the interposed entry falls back to the bundle-internal copy: it takes
+the basename of the requested path and tries `<bundle>/Frameworks/<basename>` first, then
 `<bundle>/<basename>`, returning the first that loads. The bundle paths are handed to the
 real loader directly, so the fallback never re-enters the redirect chain (no recursion),
-and every attempt stays under the same re-entrancy guard. A successful fallback is logged
-to stderr (`SHIM dlopen fallback ... -> ...`) while `Documents/shim_debug.txt` exists.
+and every attempt stays under the same re-entrancy guard. The fallback covers EVERY failed
+`dlopen`/`dlopen_preflight`, not only redirected paths: an engine can hand `dlopen()` a
+library name or path the redirect chain does not know (for example an extension gameplay
+module), and without the fallback that failure would be silent -- the caller just gets NULL
+and the module stays missing. The dyld-init and re-entrancy windows remain pure
+pass-through: touching config or the file system is not safe there. Every entry and outcome
+is traced to stderr while `Documents/shim_debug.txt` exists (`SHIM dlopen <stage>: in=...`,
+stages: pass / redirected / direct / fallback-hit / fallback-miss and the preflight
+counterparts); the traces carry paths only, no sensitive data.
 `dlopen_preflight` gets the same treatment (it only probes; it never loads).
 
 Static guards live in `tools-linux/tests/test_system_integrations.py`: the interpose table
 exists in both override trees, the trees stay byte-identical, the real-loader resolution
-never calls the shim's own interposed symbol, and the fallback tries Frameworks/ before the
-bundle root without re-entering the redirect chain.
+never calls the shim's own interposed symbol, the fallback tries Frameworks/ before the
+bundle root without re-entering the redirect chain, and the fallback is asserted on both
+the redirected and the non-redirectable failure paths.
 
 ### dlsym interception (SHIMDlsymSlot)
 

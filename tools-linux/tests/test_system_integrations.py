@@ -245,10 +245,10 @@ class TestDlopenRedirect(unittest.TestCase):
         # whitelist gate: only redirectable paths enter Redirect(); others pass through
         self.assertIn("ShimDlShouldRedirect", text,
                       "whitelist gate missing")
-        self.assertIn("if (!ShimDlShouldRedirect(path)) return ShimRealDlopen(path, flags);", text,
-                      "dlopen whitelist bypass missing")
-        self.assertIn("if (!ShimDlShouldRedirect(path)) return ShimRealDlopenPreflight(path);", text,
-                      "dlopen_preflight whitelist bypass missing")
+        self.assertIn("int redirected = ShimDlShouldRedirect(path);", text,
+                      "dlopen whitelist gate missing")
+        self.assertIn("redirected = ShimDlShouldRedirect(path);", text,
+                      "dlopen_preflight whitelist gate missing")
 
     def test_thread_local_buffer(self):
         text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
@@ -265,11 +265,26 @@ class TestDlopenRedirect(unittest.TestCase):
     def test_fallback_calls_redirect_then_bundle(self):
         text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
         # dlopen: redirected load first, fallback only when it failed
-        self.assertIn("void *r = ShimRealDlopen(p, flags);\n    if (!r) r = ShimDlopenFallback(p, flags);",
+        self.assertIn("r = ShimRealDlopen(p, flags);\n        if (!r) r = ShimDlopenFallback(p, flags);",
                       text, "dlopen must try the redirect first, then the fallback")
         # dlopen_preflight: same order
-        self.assertIn("int r = ShimRealDlopenPreflight(p);\n    if (!r) r = ShimDlopenPreflightFallback(p);",
+        self.assertIn("r = ShimRealDlopenPreflight(p);\n        if (!r) r = ShimDlopenPreflightFallback(p);",
                       text, "dlopen_preflight must try the redirect first, then the fallback")
+
+    def test_fallback_applies_to_all_failure_paths(self):
+        # The bundle fallback must cover EVERY failed dlopen/dlopen_preflight,
+        # including paths the redirect whitelist does not know: a bare failure
+        # there used to leave a silently missing module. The dyld-init and
+        # re-entrancy windows stay pure pass-through (no config/file access).
+        text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
+        self.assertIn("r = ShimRealDlopen(path, flags);\n        if (!r) r = ShimDlopenFallback(path, flags);",
+                      text, "dlopen: non-redirectable failure must also fall back")
+        self.assertIn("r = ShimRealDlopenPreflight(path);\n        if (!r) r = ShimDlopenPreflightFallback(path);",
+                      text, "dlopen_preflight: non-redirectable failure must also fall back")
+        self.assertIn("ShimDlTraceDlopen(path, redirected ? \"redirected\" : \"direct\", r ? \"ok\" : \"fail\");",
+                      text, "entry/exit trace missing")
+        self.assertIn("ShimDlTraceDlopen(path, \"pass\", r ? \"ok\" : \"fail\");",
+                      text, "pass-through window trace missing")
 
     def test_fallback_uses_basename_and_bundle_dirs(self):
         text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
@@ -292,17 +307,21 @@ class TestDlopenRedirect(unittest.TestCase):
         self.assertIn("ShimRealDlopen(", block, "fallback must load through the real loader")
         # both fallbacks sit inside the re-entrancy guard window (guard set before,
         # cleared after the fallback call in each interposed entry)
-        self.assertIn("if (!r) r = ShimDlopenFallback(p, flags);\n    tInLoader = 0;", text,
+        self.assertIn("if (!r) r = ShimDlopenFallback(p, flags);   // redirected load failed: bundle copy\n        tInLoader = 0;", text,
                       "dlopen fallback must run under the re-entrancy guard")
-        self.assertIn("if (!r) r = ShimDlopenPreflightFallback(p);\n    tInLoader = 0;", text,
+        self.assertIn("if (!r) r = ShimDlopenPreflightFallback(p); // preflight failed: bundle copy\n        tInLoader = 0;", text,
                       "dlopen_preflight fallback must run under the re-entrancy guard")
 
     def test_fallback_logs_are_debug_gated(self):
         text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
-        self.assertIn('ShimUELog("SHIM dlopen fallback', text,
-                      "fallback success must be logged (gated on shim_debug.txt)")
-        self.assertIn('ShimUELog("SHIM dlopen preflight fallback', text,
-                      "preflight fallback success must be logged")
+        self.assertIn('ShimUELog("SHIM dlopen %s: in=%s %s', text,
+                      "dlopen trace must be logged (gated on shim_debug.txt)")
+        self.assertIn('ShimDlTraceDlopen(p, "fallback-hit", buf)', text,
+                      "fallback success must be traced")
+        self.assertIn('ShimDlTraceDlopen(p, "preflight-fallback-hit", buf)', text,
+                      "preflight fallback success must be traced")
+        self.assertIn('ShimDlTraceDlopen(p, "fallback-miss", "")', text,
+                      "fallback miss must be traced (silent failures need a trace)")
 
     def test_no_app_specific_content(self):
         text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()

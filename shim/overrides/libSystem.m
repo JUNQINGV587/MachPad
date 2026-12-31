@@ -1150,12 +1150,24 @@ static int ShimDlShouldRedirect(const char *path) {
 static void *ShimDlopen(const char *path, int flags);
 static int ShimDlopenPreflight(const char *path);
 
+// Diagnostics: log every dlopen/dlopen_preflight entry and outcome while
+// <home>/Documents/shim_debug.txt exists (ShimUELog is gated; paths only,
+// no sensitive data). Gives a trace for loads that end up failing silently.
+static void ShimDlTraceDlopen(const char *path, const char *stage, const char *detail) {
+    ShimUELog("SHIM dlopen %s: in=%s %s\n", stage, path ? path : "(null)", detail ? detail : "");
+}
+
 // Bundle-internal fallback for a failed redirected dlopen. A redirect may point at a copy
 // the loader refuses to load (iOS rejects code-signature-invalid images that live outside
 // the signed bundle), while the bundle still carries a copy of the same library that is
 // signed and loadable. On failure, retry the basename inside the bundle: Frameworks/ first,
 // then the bundle root. The bundle paths are loaded directly, so they never re-enter the
 // redirect chain (no recursion); the re-entrancy guard stays up around every attempt.
+// The fallback applies to EVERY failed dlopen/dlopen_preflight, not only redirected
+// paths: an engine can hand dlopen() a library name or path the redirect chain does
+// not know, and a bare failure there leaves a silently missing module. The guard
+// still skips the dyld-init and re-entrancy windows, where touching config or the
+// file system is not safe; those calls pass through exactly as before.
 static void *ShimDlopenFallback(const char *p, int flags) {
     static _Thread_local char buf[PATH_MAX];
     const char *base = strrchr(p, '/');
@@ -1169,28 +1181,43 @@ static void *ShimDlopenFallback(const char *p, int flags) {
             continue;                               // candidate too long: skip, not fatal
         void *r = ShimRealDlopen(buf, flags);
         if (r) {
-            ShimUELog("SHIM dlopen fallback %s -> %s\n", p, buf);
+            ShimDlTraceDlopen(p, "fallback-hit", buf);
             return r;
         }
     }
     if (snprintf(buf, sizeof buf, "%s/%s", bundle, base) < (int)sizeof buf) {
         void *r = ShimRealDlopen(buf, flags);
         if (r) {
-            ShimUELog("SHIM dlopen fallback %s -> %s\n", p, buf);
+            ShimDlTraceDlopen(p, "fallback-hit", buf);
             return r;
         }
     }
+    ShimDlTraceDlopen(p, "fallback-miss", "");
     return NULL;                                    // every candidate failed: caller reports NULL
 }
 static void *ShimDlopen(const char *path, int flags) {
-    if (tInLoader || !ShimDyldInitDone || !path || !*path) return ShimRealDlopen(path, flags);
-    if (!ShimDlShouldRedirect(path)) return ShimRealDlopen(path, flags);
-    tInLoader = 1;
-    static _Thread_local char buf[PATH_MAX];
-    const char *p = Redirect(path, buf, sizeof buf);
-    void *r = ShimRealDlopen(p, flags);
-    if (!r) r = ShimDlopenFallback(p, flags);
-    tInLoader = 0;
+    if (!path || !*path) return ShimRealDlopen(path, flags);
+    // dyld-init window: config and file-system access are not safe, pass through.
+    if (tInLoader || !ShimDyldInitDone) {
+        void *r = ShimRealDlopen(path, flags);
+        ShimDlTraceDlopen(path, "pass", r ? "ok" : "fail");
+        return r;
+    }
+    int redirected = ShimDlShouldRedirect(path);
+    void *r;
+    if (redirected) {
+        tInLoader = 1;
+        static _Thread_local char buf[PATH_MAX];
+        const char *p = Redirect(path, buf, sizeof buf);
+        r = ShimRealDlopen(p, flags);
+        if (!r) r = ShimDlopenFallback(p, flags);   // redirected load failed: bundle copy
+        tInLoader = 0;
+    } else {
+        // Not redirectable: try the real loader first; on failure retry inside the bundle.
+        r = ShimRealDlopen(path, flags);
+        if (!r) r = ShimDlopenFallback(path, flags);
+    }
+    ShimDlTraceDlopen(path, redirected ? "redirected" : "direct", r ? "ok" : "fail");
     return r;
 }
 // Preflight counterpart of ShimDlopenFallback: same bundle candidates, same order, same
@@ -1208,28 +1235,42 @@ static int ShimDlopenPreflightFallback(const char *p) {
             continue;
         int r = ShimRealDlopenPreflight(buf);
         if (r) {
-            ShimUELog("SHIM dlopen preflight fallback %s -> %s\n", p, buf);
+            ShimDlTraceDlopen(p, "preflight-fallback-hit", buf);
             return r;
         }
     }
     if (snprintf(buf, sizeof buf, "%s/%s", bundle, base) < (int)sizeof buf) {
         int r = ShimRealDlopenPreflight(buf);
         if (r) {
-            ShimUELog("SHIM dlopen preflight fallback %s -> %s\n", p, buf);
+            ShimDlTraceDlopen(p, "preflight-fallback-hit", buf);
             return r;
         }
     }
+    ShimDlTraceDlopen(p, "preflight-fallback-miss", "");
     return 0;
 }
 static int ShimDlopenPreflight(const char *path) {
-    if (tInLoader || !ShimDyldInitDone || !path || !*path) return ShimRealDlopenPreflight(path);
-    if (!ShimDlShouldRedirect(path)) return ShimRealDlopenPreflight(path);
-    tInLoader = 1;
-    static _Thread_local char buf[PATH_MAX];
-    const char *p = Redirect(path, buf, sizeof buf);
-    int r = ShimRealDlopenPreflight(p);
-    if (!r) r = ShimDlopenPreflightFallback(p);
-    tInLoader = 0;
+    if (!path || !*path) return ShimRealDlopenPreflight(path);
+    // dyld-init window: config and file-system access are not safe, pass through.
+    if (tInLoader || !ShimDyldInitDone) {
+        int r = ShimRealDlopenPreflight(path);
+        ShimDlTraceDlopen(path, "pass", r ? "ok" : "fail");
+        return r;
+    }
+    int redirected = ShimDlShouldRedirect(path);
+    int r;
+    if (redirected) {
+        tInLoader = 1;
+        static _Thread_local char buf[PATH_MAX];
+        const char *p = Redirect(path, buf, sizeof buf);
+        r = ShimRealDlopenPreflight(p);
+        if (!r) r = ShimDlopenPreflightFallback(p); // preflight failed: bundle copy
+        tInLoader = 0;
+    } else {
+        r = ShimRealDlopenPreflight(path);
+        if (!r) r = ShimDlopenPreflightFallback(path);
+    }
+    ShimDlTraceDlopen(path, redirected ? "redirected" : "direct", r ? "ok" : "fail");
     return r;
 }
 

@@ -843,16 +843,21 @@ app 父目录重定向、大小写不敏感匹配——再把改写后的路径�
 放在线程局部缓冲区里，不同线程上的并发加载互不冲突。重定向不认识的路径原样传递，
 系统库加载不受影响。
 
-重定向后的路径加载失败时（加载器拒绝它——iOS 对签名包之外的副本即使签名正确也会判
-code signature invalid），被拦截的入口回退到 bundle 内同名库：取重定向路径的
-basename，先试 `<bundle>/Frameworks/<basename>`，再试 `<bundle>/<basename>`，返回第一个
-加载成功的。bundle 路径直接交给真实加载器，回退永不重入重定向链（无递归），所有尝试
-都在同一个重入守卫之下。回退成功会写 stderr（`SHIM dlopen fallback ... -> ...`），
-前提是 `Documents/shim_debug.txt` 存在。`dlopen_preflight` 同样处理（它只探测不加载）。
+加载失败时，被拦截的入口回退到 bundle 内同名库：取请求路径的 basename，先试
+`<bundle>/Frameworks/<basename>`，再试 `<bundle>/<basename>`，返回第一个加载成功的。
+bundle 路径直接交给真实加载器，回退永不重入重定向链（无递归），所有尝试都在同一个
+重入守卫之下。回退覆盖**每一次**失败的 `dlopen`/`dlopen_preflight`，而不只是被重定向
+的路径：引擎可能把重定向链不认识的库名或路径（例如扩展玩法模块）交给 `dlopen()`，
+没有回退时这类失败是静默的——调用方只拿到 NULL，模块就此缺失。dyld 初始化窗口与
+重入窗口保持纯直通：那里触碰配置或文件系统不安全。每个入口与结果都会写 stderr
+（`SHIM dlopen <stage>: in=...`，stage 有 pass / redirected / direct / fallback-hit /
+fallback-miss 及 preflight 对应项），前提是 `Documents/shim_debug.txt` 存在；日志只含
+路径，不含敏感数据。`dlopen_preflight` 同样处理（它只探测不加载）。
 
 静态守卫在 tools-linux/tests/test_system_integrations.py：interpose 表在两个覆盖树
-都存在、两树保持字节一致、真实加载器解析永不调用 shim 自己的被拦截符号，且回退先试
-Frameworks/ 再试 bundle 根、不重入重定向链。
+都存在、两树保持字节一致、真实加载器解析永不调用 shim 自己的被拦截符号，回退先试
+Frameworks/ 再试 bundle 根、不重入重定向链，且断言回退同时挂在被重定向与非重定向
+两条失败路径上。
 
 ### dlsym 拦截（SHIMDlsymSlot）
 
