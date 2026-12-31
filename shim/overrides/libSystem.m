@@ -702,6 +702,25 @@ static const char *Redirect(const char *path, char *buf, size_t size) {
     const char *p = RedirectOnly(path, tmp, sizeof tmp);
     const char *f = FixCase(p, buf, size);
     if (f == p && p == tmp) { strlcpy(buf, tmp, size); f = buf; }
+    // A virtual-root prefix (SHIMPathRedirects key) may be followed by an already-resolved
+    // absolute path: the engine built the request from a root this chain rewrote earlier, so
+    // the suffix is a real container path. When that suffix really exists, honour it as-is;
+    // keeping the prefix would make the loader look for <prefix><real path> and fail.
+    if (f != path && f[0] == '/') {
+        for (size_t i = 0; i < gShimCfg.redirectCount; i++) {
+            const char *hit = strcasestr(f, gShimCfg.redirects[i].key);
+            if (!hit) continue;
+            const char *rest = hit + strlen(gShimCfg.redirects[i].key);
+            if (rest[0] != '/') continue;
+            static int (*realAccess)(const char *, int);
+            if (!realAccess) realAccess = RealLibc("access");
+            if (realAccess && realAccess(rest, F_OK) == 0) {
+                strlcpy(buf, rest, size);
+                f = buf;
+                break;
+            }
+        }
+    }
     // Last link of the chain: a UE descriptor that is still missing after every redirect is
     // served from the synthetic container copy (see above). ShimUProjectMissing reads f
     // before anything writes buf, so f aliasing buf here is safe. The request's basename
