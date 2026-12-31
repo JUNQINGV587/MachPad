@@ -281,13 +281,25 @@ def test_stub_kinds_keyed_by_symbol():
         problems.append("notification constant not emitted as an NSString data stub")
     if not re.search(r'void \*shim_f\d+\(void\) __asm__\("_NSRectFill"\);', src):
         problems.append("function symbol not emitted as a void* function stub")
-    # negative control: the old bug (tuple-keyed kinds passed through) must
-    # demote the notification constant to a function stub
+    # negative control (updated by card t37k): the old bug shape (tuple-keyed
+    # kinds) must no longer silently demote the constant to a func stub —
+    # gen_stub_source now falls back to the naming heuristic for missing kinds.
     bad = mod.gen_stub_source("AppKit", missing, kinds, set())
-    if not re.search(r'void \*shim_f\d+\(void\) __asm__\("_NSWindowWillCloseNotification"\);', bad):
-        problems.append("negative control: tuple-keyed kinds did NOT reproduce the func-stub bug")
+    if not re.search(r'NSString \*shim_d\d+ __asm__\("_NSWindowWillCloseNotification"\) = @"NSWindowWillCloseNotification";', bad):
+        problems.append("defense: tuple-keyed kinds were not caught by the missing-kind heuristic")
+    if not re.search(r'void \*shim_f\d+\(void\) __asm__\("_NSRectFill"\);', bad):
+        problems.append("defense: plain function still emits a func stub under the heuristic")
     record(name, "PASS" if not problems else "FAIL",
            "; ".join(problems) or "sym-keyed remap keeps data/func; NSString constant and function stub shapes correct")
+
+
+def test_shim_gate_symbol_kinds():
+    """Card t37k: gate symbol-kind check on synthesized dylibs + the
+    gen_stub_source missing-kind fallback (tests/test_shim_gate.py)."""
+    if HERE not in sys.path:
+        sys.path.insert(0, HERE)
+    import test_shim_gate
+    test_shim_gate.run(record)
 
 
 def main():
@@ -299,6 +311,7 @@ def main():
     test_skip_gate_requires_reason()
     test_gap_for_lib_version_folder()
     test_stub_kinds_keyed_by_symbol()
+    test_shim_gate_symbol_kinds()
     failed = [n for n, s, _ in results if s == "FAIL"]
     skipped = [n for n, s, _ in results if s == "SKIP"]
     print(f"\n{len(results) - len(failed) - len(skipped)} passed, {len(failed)} failed, {len(skipped)} skipped")

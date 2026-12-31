@@ -163,7 +163,14 @@ def gen_stub_source(name, items, kinds, skip_classes):
            '    class_addMethod(meta ? object_getClass(c) : c, s, (IMP)(init ? ShimStubInit : ShimStubIMP), "@@:"); return YES; }']
     classes = {}
     for i, sym in enumerate(sorted(items)):
-        kind = kinds.get(sym, "func")
+        kind = kinds.get(sym)
+        if kind is None:
+            # Defense: a missing kind must not silently become a func stub — a
+            # data constant emitted as a function crashes whoever reads it as
+            # data. Fall back to the naming heuristic and say so on stderr.
+            kind = "data" if DATA_NAME.search(sym) else "func"
+            print(f"warning: gen_stub_source: no kind recorded for {sym}; "
+                  f"guessed {kind!r} from the symbol name", file=sys.stderr)
         if sym.startswith("_OBJC_METACLASS_$_") or sym.startswith("_OBJC_EHTYPE_$_"):
             continue  # emitted with the class
         if sym.startswith("_OBJC_CLASS_$_"):
@@ -977,7 +984,8 @@ def _step_gate(ctx, a, dry):
     new = ctx["dylib"]
     if dry:
         print("gate compares new vs reference on: install_name, LC_REEXPORT_DYLIB set, dependency list,")
-        print("  platform_version (minos/sdk), exported objc class set — machine-readable PASS/FAIL + diff")
+        print("  platform_version (minos/sdk), exported objc class set, exported symbol func/data")
+        print("  kinds — machine-readable PASS/FAIL + diff")
         print("stop condition: any check FAIL -> fail with rollback (only --skip-gate --reason bypasses)")
         return
     if not os.path.isfile(new):

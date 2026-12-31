@@ -131,7 +131,10 @@ canonical one (e.g. `Versions/C` vs `Versions/A`), and an exact-path lookup woul
 the whole gap. `--ipa` alone scans only the symbols the converted binaries bind to the shim
 dylib, which can understate the full conversion's gap surface; use `--mac-app` whenever the
 shim's exported class surface must match the full conversion. The pre-sign gate rejects a
-rebuilt dylib that lost objc classes relative to the known-good package.
+rebuilt dylib that lost objc classes relative to the known-good package. It also checks
+exported-symbol type consistency: every symbol both dylibs define must keep the same
+function/data kind, so a constant re-emitted as a function (or a function as data) fails
+the gate.
 
 ## 5. Build & run the probe (no Mac, from scratch)
 
