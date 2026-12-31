@@ -254,6 +254,56 @@ class TestDlopenRedirect(unittest.TestCase):
         text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
         self.assertIn("_Thread_local", text, "redirected path buffer must be thread-local")
 
+    def test_bundle_fallback_present_both_dirs(self):
+        for label, d in DIRS.items():
+            text = open(os.path.join(d, self.LIBSYS), encoding="utf-8").read()
+            self.assertIn("ShimDlopenFallback", text,
+                          "%s: no dlopen bundle fallback" % label)
+            self.assertIn("ShimDlopenPreflightFallback", text,
+                          "%s: no dlopen_preflight bundle fallback" % label)
+
+    def test_fallback_calls_redirect_then_bundle(self):
+        text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
+        # dlopen: redirected load first, fallback only when it failed
+        self.assertIn("void *r = ShimRealDlopen(p, flags);\n    if (!r) r = ShimDlopenFallback(p, flags);",
+                      text, "dlopen must try the redirect first, then the fallback")
+        # dlopen_preflight: same order
+        self.assertIn("int r = ShimRealDlopenPreflight(p);\n    if (!r) r = ShimDlopenPreflightFallback(p);",
+                      text, "dlopen_preflight must try the redirect first, then the fallback")
+
+    def test_fallback_uses_basename_and_bundle_dirs(self):
+        text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
+        block = text[text.index("static void *ShimDlopenFallback"):]
+        block = block[:block.index("static void *ShimDlopen(const char *path")]
+        self.assertIn("strrchr(p, '/')", block, "fallback must take the basename")
+        self.assertIn("ShimBundleDir()", block, "fallback must resolve the bundle directory")
+        self.assertIn("Frameworks", block, "fallback must try Frameworks/ before the bundle root")
+        # the bundle root candidate comes after the Frameworks loop
+        self.assertLess(block.index("Frameworks"), block.rindex('"%s/%s"'),
+                        "bundle-root candidate must come after Frameworks/")
+
+    def test_fallback_does_not_reenter_redirect_chain(self):
+        text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
+        block = text[text.index("static void *ShimDlopenFallback"):]
+        block = block[:block.index("static void *ShimDlopen(const char *path")]
+        # the fallback hands absolute bundle paths straight to the real loader;
+        # it must never call Redirect() (that would re-enter the chain and recurse)
+        self.assertNotIn("Redirect(", block, "fallback must not re-enter the redirect chain")
+        self.assertIn("ShimRealDlopen(", block, "fallback must load through the real loader")
+        # both fallbacks sit inside the re-entrancy guard window (guard set before,
+        # cleared after the fallback call in each interposed entry)
+        self.assertIn("if (!r) r = ShimDlopenFallback(p, flags);\n    tInLoader = 0;", text,
+                      "dlopen fallback must run under the re-entrancy guard")
+        self.assertIn("if (!r) r = ShimDlopenPreflightFallback(p);\n    tInLoader = 0;", text,
+                      "dlopen_preflight fallback must run under the re-entrancy guard")
+
+    def test_fallback_logs_are_debug_gated(self):
+        text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
+        self.assertIn('ShimUELog("SHIM dlopen fallback', text,
+                      "fallback success must be logged (gated on shim_debug.txt)")
+        self.assertIn('ShimUELog("SHIM dlopen preflight fallback', text,
+                      "preflight fallback success must be logged")
+
     def test_no_app_specific_content(self):
         text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()
         block = text[text.index("MARK: Dynamic-library loading"):]

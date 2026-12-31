@@ -843,8 +843,16 @@ app 父目录重定向、大小写不敏感匹配——再把改写后的路径�
 放在线程局部缓冲区里，不同线程上的并发加载互不冲突。重定向不认识的路径原样传递，
 系统库加载不受影响。
 
+重定向后的路径加载失败时（加载器拒绝它——iOS 对签名包之外的副本即使签名正确也会判
+code signature invalid），被拦截的入口回退到 bundle 内同名库：取重定向路径的
+basename，先试 `<bundle>/Frameworks/<basename>`，再试 `<bundle>/<basename>`，返回第一个
+加载成功的。bundle 路径直接交给真实加载器，回退永不重入重定向链（无递归），所有尝试
+都在同一个重入守卫之下。回退成功会写 stderr（`SHIM dlopen fallback ... -> ...`），
+前提是 `Documents/shim_debug.txt` 存在。`dlopen_preflight` 同样处理（它只探测不加载）。
+
 静态守卫在 tools-linux/tests/test_system_integrations.py：interpose 表在两个覆盖树
-都存在、两树保持字节一致、真实加载器解析永不调用 shim 自己的被拦截符号。
+都存在、两树保持字节一致、真实加载器解析永不调用 shim 自己的被拦截符号，且回退先试
+Frameworks/ 再试 bundle 根、不重入重定向链。
 
 ### dlsym 拦截（SHIMDlsymSlot）
 

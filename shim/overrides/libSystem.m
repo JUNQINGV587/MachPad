@@ -1147,6 +1147,41 @@ static int ShimDlShouldRedirect(const char *path) {
     if (strstr(path, "../../../") || strstr(path, "..%2F")) return 1;   // UE packaged-layout markers
     return 0;
 }
+static void *ShimDlopen(const char *path, int flags);
+static int ShimDlopenPreflight(const char *path);
+
+// Bundle-internal fallback for a failed redirected dlopen. A redirect may point at a copy
+// the loader refuses to load (iOS rejects code-signature-invalid images that live outside
+// the signed bundle), while the bundle still carries a copy of the same library that is
+// signed and loadable. On failure, retry the basename inside the bundle: Frameworks/ first,
+// then the bundle root. The bundle paths are loaded directly, so they never re-enter the
+// redirect chain (no recursion); the re-entrancy guard stays up around every attempt.
+static void *ShimDlopenFallback(const char *p, int flags) {
+    static _Thread_local char buf[PATH_MAX];
+    const char *base = strrchr(p, '/');
+    base = base ? base + 1 : p;                     // basename: works for any library suffix
+    if (!base || !*base) return NULL;
+    const char *bundle = ShimBundleDir();
+    if (!bundle) return NULL;
+    static const char *const subdirs[] = { "Frameworks", NULL };
+    for (int i = 0; subdirs[i]; i++) {
+        if (snprintf(buf, sizeof buf, "%s/%s/%s", bundle, subdirs[i], base) >= (int)sizeof buf)
+            continue;                               // candidate too long: skip, not fatal
+        void *r = ShimRealDlopen(buf, flags);
+        if (r) {
+            ShimUELog("SHIM dlopen fallback %s -> %s\n", p, buf);
+            return r;
+        }
+    }
+    if (snprintf(buf, sizeof buf, "%s/%s", bundle, base) < (int)sizeof buf) {
+        void *r = ShimRealDlopen(buf, flags);
+        if (r) {
+            ShimUELog("SHIM dlopen fallback %s -> %s\n", p, buf);
+            return r;
+        }
+    }
+    return NULL;                                    // every candidate failed: caller reports NULL
+}
 static void *ShimDlopen(const char *path, int flags) {
     if (tInLoader || !ShimDyldInitDone || !path || !*path) return ShimRealDlopen(path, flags);
     if (!ShimDlShouldRedirect(path)) return ShimRealDlopen(path, flags);
@@ -1154,8 +1189,37 @@ static void *ShimDlopen(const char *path, int flags) {
     static _Thread_local char buf[PATH_MAX];
     const char *p = Redirect(path, buf, sizeof buf);
     void *r = ShimRealDlopen(p, flags);
+    if (!r) r = ShimDlopenFallback(p, flags);
     tInLoader = 0;
     return r;
+}
+// Preflight counterpart of ShimDlopenFallback: same bundle candidates, same order, same
+// gate; preflight only answers whether the candidate would load (never loads it).
+static int ShimDlopenPreflightFallback(const char *p) {
+    static _Thread_local char buf[PATH_MAX];
+    const char *base = strrchr(p, '/');
+    base = base ? base + 1 : p;
+    if (!base || !*base) return 0;
+    const char *bundle = ShimBundleDir();
+    if (!bundle) return 0;
+    static const char *const subdirs[] = { "Frameworks", NULL };
+    for (int i = 0; subdirs[i]; i++) {
+        if (snprintf(buf, sizeof buf, "%s/%s/%s", bundle, subdirs[i], base) >= (int)sizeof buf)
+            continue;
+        int r = ShimRealDlopenPreflight(buf);
+        if (r) {
+            ShimUELog("SHIM dlopen preflight fallback %s -> %s\n", p, buf);
+            return r;
+        }
+    }
+    if (snprintf(buf, sizeof buf, "%s/%s", bundle, base) < (int)sizeof buf) {
+        int r = ShimRealDlopenPreflight(buf);
+        if (r) {
+            ShimUELog("SHIM dlopen preflight fallback %s -> %s\n", p, buf);
+            return r;
+        }
+    }
+    return 0;
 }
 static int ShimDlopenPreflight(const char *path) {
     if (tInLoader || !ShimDyldInitDone || !path || !*path) return ShimRealDlopenPreflight(path);
@@ -1164,6 +1228,7 @@ static int ShimDlopenPreflight(const char *path) {
     static _Thread_local char buf[PATH_MAX];
     const char *p = Redirect(path, buf, sizeof buf);
     int r = ShimRealDlopenPreflight(p);
+    if (!r) r = ShimDlopenPreflightFallback(p);
     tInLoader = 0;
     return r;
 }

@@ -1016,9 +1016,20 @@ re-enters its own entry. NULL or empty paths pass through untouched; the rewritt
 in a thread-local buffer so concurrent loads on different threads do not collide. Paths the
 redirects do not recognise are passed through unchanged, so system-library loads are unaffected.
 
+When the redirected path fails to load (the loader rejects it -- on iOS a copy that lives
+outside the signed bundle fails code-signature validation even when it is correctly
+signed), the interposed entry falls back to the bundle-internal copy: it takes the
+basename of the redirected path and tries `<bundle>/Frameworks/<basename>` first, then
+`<bundle>/<basename>`, returning the first that loads. The bundle paths are handed to the
+real loader directly, so the fallback never re-enters the redirect chain (no recursion),
+and every attempt stays under the same re-entrancy guard. A successful fallback is logged
+to stderr (`SHIM dlopen fallback ... -> ...`) while `Documents/shim_debug.txt` exists.
+`dlopen_preflight` gets the same treatment (it only probes; it never loads).
+
 Static guards live in `tools-linux/tests/test_system_integrations.py`: the interpose table
-exists in both override trees, the trees stay byte-identical, and the real-loader resolution
-never calls the shim's own interposed symbol.
+exists in both override trees, the trees stay byte-identical, the real-loader resolution
+never calls the shim's own interposed symbol, and the fallback tries Frameworks/ before the
+bundle root without re-entering the redirect chain.
 
 ### dlsym interception (SHIMDlsymSlot)
 
