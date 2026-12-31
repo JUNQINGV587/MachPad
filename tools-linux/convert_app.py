@@ -36,6 +36,7 @@ import mini_carrier  # noqa: E402
 import shim_gate  # noqa: E402
 from macho import align_string_pool, set_ios_build, thin_arm64  # noqa: E402
 from objc_classes import MacClassTable  # noqa: E402
+import toolchain  # noqa: E402  (module form: require_sdk for main()'s early SDK check)
 from toolchain import CLANG, IOS_LINK, IPHONE_SDK, LLVM_NM, SWIFT_BIN  # noqa: E402
 
 MAC_ROOT = "Mac"
@@ -449,6 +450,13 @@ def main():
                    help="incremental shim rebuild pipeline: gap->compile->gate->swap->sign->mini->install->smoke "
                         "(run it as: convert_app.py rebuild-shim --help)")
     a = ap.parse_args()
+    # The conversion compiles shims against the iOS SDK: stop with the one
+    # actionable error when it is missing (a machine without the SDK can still
+    # run --help; it just cannot convert).
+    try:
+        toolchain.require_sdk("iPhoneOS", "IPHONE_SDK")
+    except RuntimeError as e:
+        sys.exit(f"error: {e}")
     MAC_ROOT = a.mac_root  # every later MAC_ROOT step follows: copy/layout, rpath/dep rewrite,
                            # Info.plist SHIMMacRoot, steam stub, ...
     out = os.path.abspath(a.out_app)

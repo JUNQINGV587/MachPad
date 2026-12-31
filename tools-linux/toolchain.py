@@ -5,6 +5,12 @@ Environment overrides (all optional):
   IPHONE_SDK / MACOS_SDK explicit SDK directories
   SWIFT_BIN              directory containing clang / llvm-nm
   CLANG / LLVM_NM / LD64_LLD  explicit tool paths
+
+Importing this module never fails on a machine without the SDKs or the Swift
+toolchain: the constants below fall back to the default paths they would have
+(convert_app's preflight reports a missing toolchain, and main()'s early check
+turns a missing iOS SDK into one clear error naming IPHONE_SDK). Callers that
+must fail hard on a missing SDK use require_sdk().
 """
 import glob
 import os
@@ -15,12 +21,16 @@ ART = os.environ.get("DARWIN_ARTIFACTBUNDLE") or os.path.join(
     HOME, ".swiftpm", "swift-sdks", "darwin.artifactbundle")
 
 
+def _sdk_base(platform):
+    return os.path.join(ART, "Developer", "Platforms", platform + ".platform",
+                        "Developer", "SDKs")
+
+
 def _sdk(platform, env):
     value = os.environ.get(env)
     if value:
         return value
-    base = os.path.join(ART, "Developer", "Platforms", platform + ".platform",
-                        "Developer", "SDKs")
+    base = _sdk_base(platform)
     exact = os.path.join(base, platform + ".sdk")
     if os.path.isdir(exact):
         return exact
@@ -30,11 +40,27 @@ def _sdk(platform, env):
     raise RuntimeError("no %s SDK under %s (set %s)" % (platform, base, env))
 
 
-IPHONE_SDK = _sdk("iPhoneOS", "IPHONE_SDK")
-MACOS_SDK = _sdk("MacOSX", "MACOS_SDK")
+def require_sdk(platform, env):
+    """Strict SDK lookup: the SDK directory, or RuntimeError whose message
+    names the env var to set (for callers where a missing SDK must stop it)."""
+    return _sdk(platform, env)
 
 
-def _swift_bin():
+def _sdk_or_default(platform, env):
+    """_sdk, but returning the default expected path instead of raising when
+    nothing is found, so importing this module (and gap.py's / objc_classes'
+    `from toolchain import ...`) never fails on a machine without the SDK."""
+    try:
+        return _sdk(platform, env)
+    except RuntimeError:
+        return os.path.join(_sdk_base(platform), platform + ".sdk")
+
+
+IPHONE_SDK = _sdk_or_default("iPhoneOS", "IPHONE_SDK")
+MACOS_SDK = _sdk_or_default("MacOSX", "MACOS_SDK")
+
+
+def _swift_bin(strict=True):
     value = os.environ.get("SWIFT_BIN")
     if value:
         return value
@@ -48,10 +74,12 @@ def _swift_bin():
     for cand in candidates:
         if os.path.exists(os.path.join(cand, "clang")):
             return cand
-    raise RuntimeError("Swift toolchain not found (set SWIFT_BIN)")
+    if strict:
+        raise RuntimeError("Swift toolchain not found (set SWIFT_BIN)")
+    return candidates[0]  # reported as missing by callers that check isfile(CLANG)
 
 
-SWIFT_BIN = _swift_bin()
+SWIFT_BIN = _swift_bin(strict=False)
 CLANG = os.environ.get("CLANG") or os.path.join(SWIFT_BIN, "clang")
 LLVM_NM = os.environ.get("LLVM_NM") or os.path.join(SWIFT_BIN, "llvm-nm")
 LD64_LLD = os.environ.get("LD64_LLD") or os.path.join(ART, "toolset", "bin", "ld64.lld")

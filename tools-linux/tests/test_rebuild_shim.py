@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Acceptance tests for the rebuild-shim pipeline (card: rebuild-shim).
 
-Standalone — no pytest. Run on a machine that has the iOS toolchain and the
-known-good IPAs (the handheld); every check whose inputs are missing prints
-SKIP + reason instead of faking a PASS:
+Standalone — no pytest. The --help, positional-form and gap_for_lib checks run
+anywhere (they need no SDK). The checks that need the iOS toolchain or the
+known-good IPAs (the handheld) print SKIP + reason when their inputs are
+missing, instead of faking a PASS:
 
     python3 tests/test_rebuild_shim.py
 
