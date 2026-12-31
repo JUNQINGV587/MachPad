@@ -47,6 +47,7 @@ static struct {
     size_t redirectCount;
     double reportedMemoryGB;        // SHIMReportedMemoryGB (0 when absent)
     const char *migrate;            // SHIMMigrateResources ("<srcRel>=<dstRel>", NULL when absent)
+    const char *dlsymSlot;          // SHIMDlsymSlot ("0x<offset from main executable base>")
 } gShimCfg;
 
 static _Thread_local int gShimCfgLoading;  // same-thread re-entry guard (never recurses)
@@ -129,6 +130,7 @@ static void ParseShimConfig(void) {
     gShimCfg.macRoot = PlistString(dict, "SHIMMacRoot");
     gShimCfg.appParentRedirect = PlistString(dict, "SHIMAppParentRedirect");
     gShimCfg.migrate = PlistString(dict, "SHIMMigrateResources");
+    gShimCfg.dlsymSlot = PlistString(dict, "SHIMDlsymSlot");
     CFStringRef redKey = PlistKey("SHIMPathRedirects");
     CFTypeRef red = redKey ? CFDictionaryGetValue(dict, redKey) : NULL;
     if (redKey) CFRelease(redKey);
@@ -1077,6 +1079,45 @@ static int ShimDlopenPreflight(const char *path) {
 EXPORT char *shim_realpath(const char *path, char *out) __asm__("_realpath$DARWIN_EXTSN");
 char *shim_realpath(const char *path, char *out) {
     REAL(char *, "realpath$DARWIN_EXTSN", const char *, char *); char buf[PATH_MAX]; return real(Redirect(path, buf, sizeof buf), out);
+}
+
+// MARK: dlsym interception (Win32-emulation engines resolve libc by name with
+// dlsym(RTLD_NEXT, "chdir"/"open"/...); the real libSystem is earlier in the load order
+// than the shim, so those calls would bypass the path redirects). The converter stores the
+// main executable's _dlsym lazy-pointer offset in Info.plist (SHIMDlsymSlot); at load time
+// the slot is rewritten to shim_dlsym, which answers the file functions from this dylib and
+// forwards everything else to the real dlsym. Other images are untouched.
+EXPORT void *shim_dlsym(void *handle, const char *name);
+void *shim_dlsym(void *handle, const char *name) {
+    if (name && handle == RTLD_NEXT) {
+        static const struct { const char *n; void *f; } tab[] = {
+            {"open", (void *)open}, {"fopen", (void *)fopen}, {"stat", (void *)stat},
+            {"lstat", (void *)lstat}, {"access", (void *)access}, {"chdir", (void *)chdir},
+            {"mkdir", (void *)mkdir}, {"rmdir", (void *)rmdir}, {"unlink", (void *)unlink},
+            {"remove", (void *)remove}, {"rename", (void *)rename}, {"readlink", (void *)readlink},
+            {"realpath", (void *)shim_realpath}, {"statfs", (void *)statfs},
+            {"opendir", (void *)opendir}, {"freopen", (void *)freopen}, {"utimes", (void *)utimes},
+        };
+        for (size_t i = 0; i < sizeof tab / sizeof tab[0]; i++)
+            if (!strcmp(tab[i].n, name)) return tab[i].f;
+    }
+    static void *(*real)(void *, const char *);
+    if (!real) real = RealLibc("dlsym");
+    return real(handle, name);
+}
+__attribute__((constructor))
+static void ShimPatchGameDlsym(void) {
+    ShimConfigLoad();
+    if (!gShimCfg.dlsymSlot || !*gShimCfg.dlsymSlot) return;
+    uintptr_t off = (uintptr_t)strtoull(gShimCfg.dlsymSlot, NULL, 0);
+    const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    if (!hdr) return;
+    void **slot = (void **)((const char *)hdr + off);
+    *slot = (void *)&shim_dlsym;
+    char line[256];
+    int n = snprintf(line, sizeof line, "SHIM dlsym slot patched: main=%s off=0x%lx\n",
+                     _dyld_get_image_name(0), (unsigned long)off);
+    if (n > 0) write(2, line, (size_t)n);
 }
 
 // MARK: Path hooks beyond open/stat/access. Some games fail during localization setup after the access()

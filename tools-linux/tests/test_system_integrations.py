@@ -237,7 +237,10 @@ class TestDlopenRedirect(unittest.TestCase):
                       "real dlopen_preflight not called directly")
         self.assertIn("tInLoader", text,
                       "re-entrancy guard missing")
-        self.assertNotIn("dlsym(RTLD_NEXT", text,
+        # the loader path must never resolve dlsym through RTLD_NEXT (it would
+        # re-enter the shim's own entry); RealLibc's dlopen+dlsym handle is used
+        # for the real loader instead (see the shim_dlsym section below).
+        self.assertNotIn("RealLibc(\"dlsym\")(RTLD_NEXT", text,
                          "RTLD_NEXT resolution can re-enter the interposed entry")
         # whitelist gate: only redirectable paths enter Redirect(); others pass through
         self.assertIn("ShimDlShouldRedirect", text,
@@ -257,6 +260,66 @@ class TestDlopenRedirect(unittest.TestCase):
         block = block[:block.index("MARK: Path redirects") + 100] if "MARK: Path redirects" in block else block
         self.assertNotRegex(block, PRIVATE_PATH, "dlopen section carries a private path")
         self.assertNotRegex(block, CRED, "dlopen section carries a credential")
+
+
+class TestDlsymIntercept(unittest.TestCase):
+    LIBSYS = "libSystem.m"
+
+    def _text(self, label="shim"):
+        p = os.path.join(DIRS[label], self.LIBSYS)
+        self.assertTrue(os.path.isfile(p), "%s missing %s" % (label, self.LIBSYS))
+        with open(p, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_slot_config_parsed_both_dirs(self):
+        for label, d in DIRS.items():
+            p = os.path.join(d, self.LIBSYS)
+            self.assertTrue(os.path.isfile(p), "%s missing %s" % (label, self.LIBSYS))
+            text = open(p, encoding="utf-8").read()
+            self.assertIn("dlsymSlot", text,
+                          "%s: config struct missing dlsymSlot field" % label)
+            self.assertIn('PlistString(dict, "SHIMDlsymSlot")', text,
+                          "%s: ParseShimConfig does not read SHIMDlsymSlot" % label)
+
+    def test_shim_dlsym_answers_file_functions(self):
+        text = self._text()
+        self.assertIn("void *shim_dlsym(void *handle, const char *name)", text,
+                      "shim_dlsym definition missing")
+        self.assertIn("handle == RTLD_NEXT", text,
+                      "shim_dlsym must only answer RTLD_NEXT lookups")
+        # the file functions the redirected libc entries cover must be answered here
+        for fn in ["open", "fopen", "stat", "lstat", "access", "chdir", "mkdir",
+                   "rmdir", "unlink", "remove", "rename", "readlink", "realpath",
+                   "statfs", "opendir", "freopen", "utimes"]:
+            self.assertIn('"%s"' % fn, text,
+                          "shim_dlsym table missing %r" % fn)
+        # everything else must be forwarded to the real dlsym, resolved via real libc
+        self.assertIn('RealLibc("dlsym")', text,
+                      "shim_dlsym must forward to the real dlsym via RealLibc")
+
+    def test_constructor_patches_slot(self):
+        text = self._text()
+        self.assertIn("ShimPatchGameDlsym", text,
+                      "ShimPatchGameDlsym constructor missing")
+        self.assertIn("_dyld_get_image_header(0)", text,
+                      "constructor must locate the main executable header")
+        self.assertIn("strtoull(gShimCfg.dlsymSlot, NULL, 0)", text,
+                      "constructor must parse the slot offset")
+        self.assertIn("*slot = (void *)&shim_dlsym;", text,
+                      "constructor must rewrite the lazy-pointer slot")
+        self.assertIn("SHIM dlsym slot patched", text,
+                      "constructor must log the patched slot")
+        # the patch must be a no-op when SHIMDlsymSlot is absent (apps without it)
+        self.assertIn("if (!gShimCfg.dlsymSlot || !*gShimCfg.dlsymSlot) return;", text,
+                      "constructor must no-op when SHIMDlsymSlot is absent")
+
+    def test_no_app_specific_content(self):
+        text = self._text()
+        start = text.index("MARK: dlsym interception")
+        block = text[start:start + 4000]
+        self.assertNotRegex(block, PRIVATE_PATH, "dlsym section carries a private path")
+        self.assertNotRegex(block, CRED, "dlsym section carries a credential")
+        self.assertNotRegex(block, OFFSET, "dlsym section hardcodes an image offset")
 
 
 if __name__ == "__main__":

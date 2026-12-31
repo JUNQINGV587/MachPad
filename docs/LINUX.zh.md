@@ -845,6 +845,23 @@ app 父目录重定向、大小写不敏感匹配——再把改写后的路径�
 
 静态守卫在 tools-linux/tests/test_system_integrations.py：interpose 表在两个覆盖树
 都存在、两树保持字节一致、真实加载器解析永不调用 shim 自己的被拦截符号。
+
+### dlsym 拦截（SHIMDlsymSlot）
+
+Win32 仿真引擎用 dlsym(RTLD_NEXT, "chdir"/"open"/...) 按名字解析 libc 函数。真实
+libSystem 在加载顺序里排在 shim dylib 之前，这些查找会绑定到真实 libc，绕过上面所有
+路径重定向。拦截 dlsym 本身也帮不上忙：查找发生在 shim 自己的代码运行之前。
+
+shim 改为改写主可执行文件里的一个槽位。转换器把可执行文件的 _dlsym 懒指针偏移写进
+Info.plist（SHIMDlsymSlot，十六进制字符串）。加载时构造器（ShimPatchGameDlsym）从
+主镜像头解析该偏移，把 shim_dlsym 写进去。shim_dlsym 用本 dylib 回答重定向链覆盖的
+文件函数（open/fopen/stat/lstat/access/chdir/mkdir/rmdir/unlink/remove/rename/
+readlink/realpath/statfs/opendir/freopen/utimes），其余一律转发给真实 dlsym（经真实
+libc 解析）。其他镜像保持各自的绑定不变，影响范围只有一个可执行文件。
+
+SHIMDlsymSlot 缺席时构造器是 no-op：不需要该钩子的应用不受影响。被改写的槽位会写
+到 stderr（SHIM dlsym slot patched:），启动日志能看出钩子是否已挂载。
+
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`

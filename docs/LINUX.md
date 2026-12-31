@@ -1019,6 +1019,28 @@ redirects do not recognise are passed through unchanged, so system-library loads
 Static guards live in `tools-linux/tests/test_system_integrations.py`: the interpose table
 exists in both override trees, the trees stay byte-identical, and the real-loader resolution
 never calls the shim's own interposed symbol.
+
+### dlsym interception (SHIMDlsymSlot)
+
+Win32-emulation engines resolve libc functions by name with
+`dlsym(RTLD_NEXT, "chdir"/"open"/...)`. The real libSystem sits earlier in the load
+order than the shim dylib, so those lookups bind to the real libc and bypass every path
+redirect above. Interposing `dlsym` itself would not help either: the lookup happens
+before the shim's own code runs.
+
+The shim instead rewrites one slot in the main executable. The converter stores the
+executable's `_dlsym` lazy-pointer offset in Info.plist (`SHIMDlsymSlot`, hex string).
+At load time a constructor (`ShimPatchGameDlsym`) resolves that offset from the main
+image header and writes `shim_dlsym` into it. `shim_dlsym` answers the file functions
+the redirect chain covers (open/fopen/stat/lstat/access/chdir/mkdir/rmdir/unlink/remove/
+rename/readlink/realpath/statfs/opendir/freopen/utimes) from this dylib and forwards
+everything else to the real `dlsym`, resolved through the real libc. All other images
+keep their own bindings untouched, so the blast radius is one executable.
+
+When `SHIMDlsymSlot` is absent the constructor is a no-op: apps that do not need the
+hook are unaffected. The patched slot is logged to stderr (`SHIM dlsym slot patched:`)
+so a launch log shows whether the hook armed.
+
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`
