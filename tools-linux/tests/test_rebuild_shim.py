@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Acceptance tests for the rebuild-shim pipeline (card: rebuild-shim).
 
-Standalone — no pytest. The --help, positional-form and gap_for_lib checks run
-anywhere (they need no SDK). The checks that need the iOS toolchain or the
+Standalone — no pytest. The --help, positional-form, gap_for_lib and stub-kinds
+checks run anywhere (they need no SDK). The checks that need the iOS toolchain or the
 known-good IPAs (the handheld) print SKIP + reason when their inputs are
 missing, instead of faking a PASS:
 
@@ -252,6 +252,44 @@ def test_gap_for_lib_version_folder():
         record(name, "FAIL", f"exit {r.returncode}: {(r.stderr or r.stdout)[-300:]}")
 
 
+# --- 5. rebuild-shim stub kinds keyed by symbol (pure Python, no SDK) ---------
+
+def test_stub_kinds_keyed_by_symbol():
+    """Regression: the rebuild-shim path handed classify()'s {(lib, sym): kind}
+    dict to build_shim, but gen_stub_source looks kinds up by symbol name, so
+    every missing symbol (including NSString constants) fell back to a func
+    stub. The remap must key by symbol and keep the data/func values."""
+    name = "stub-kinds-keyed-by-symbol"
+    if TOOLS not in sys.path:
+        sys.path.insert(0, TOOLS)  # so convert_app's `from toolchain import ...` resolves
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("convert_app_under_test", CONVERT_APP)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    # --mac-app-shaped gap: kinds keyed by the app's real dependency lib path,
+    # deliberately different from any synthetic path the pipeline would build.
+    missing = {"_NSWindowWillCloseNotification", "_NSRectFill"}
+    libpath = "/SomeOther/Mac/AppKit.framework/Versions/B/AppKit"
+    kinds = {(libpath, "_NSWindowWillCloseNotification"): "data",
+             (libpath, "_NSRectFill"): "func"}
+    problems = []
+    mapped = mod.kinds_by_symbol(kinds, missing)
+    if mapped != {"_NSWindowWillCloseNotification": "data", "_NSRectFill": "func"}:
+        problems.append(f"kinds_by_symbol remap wrong: {mapped}")
+    src = mod.gen_stub_source("AppKit", missing, mapped, set())
+    if not re.search(r'NSString \*shim_d\d+ __asm__\("_NSWindowWillCloseNotification"\) = @"NSWindowWillCloseNotification";', src):
+        problems.append("notification constant not emitted as an NSString data stub")
+    if not re.search(r'void \*shim_f\d+\(void\) __asm__\("_NSRectFill"\);', src):
+        problems.append("function symbol not emitted as a void* function stub")
+    # negative control: the old bug (tuple-keyed kinds passed through) must
+    # demote the notification constant to a function stub
+    bad = mod.gen_stub_source("AppKit", missing, kinds, set())
+    if not re.search(r'void \*shim_f\d+\(void\) __asm__\("_NSWindowWillCloseNotification"\);', bad):
+        problems.append("negative control: tuple-keyed kinds did NOT reproduce the func-stub bug")
+    record(name, "PASS" if not problems else "FAIL",
+           "; ".join(problems) or "sym-keyed remap keeps data/func; NSString constant and function stub shapes correct")
+
+
 def main():
     test_help_lists_subcommand()
     test_positional_form_still_parses()
@@ -260,6 +298,7 @@ def main():
     test_dry_run()
     test_skip_gate_requires_reason()
     test_gap_for_lib_version_folder()
+    test_stub_kinds_keyed_by_symbol()
     failed = [n for n, s, _ in results if s == "FAIL"]
     skipped = [n for n, s, _ in results if s == "SKIP"]
     print(f"\n{len(results) - len(failed) - len(skipped)} passed, {len(failed)} failed, {len(skipped)} skipped")

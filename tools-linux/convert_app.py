@@ -115,6 +115,17 @@ def classify(symbols_by_lib, table):
     return kinds
 
 
+def kinds_by_symbol(kinds, syms):
+    """Re-key classify()'s {(macpath, sym): kind} to {sym: kind} for the given symbols.
+
+    gen_stub_source looks kinds up by symbol name only, so a caller whose gap kinds
+    are keyed by a different lib path than the shim it builds for (the rebuild-shim
+    --mac-app path keys them by the app's real dependency lib path) must re-key
+    before handing them to build_shim, or every stub falls back to "func".
+    """
+    return {sym: kind for (_, sym), kind in kinds.items() if sym in syms}
+
+
 def linkable_owner(idx, sym):
     """A public iOS library (framework or /usr/lib/*.dylib) that provides sym, or None."""
     cands = [n for n in idx.names if (".framework/" in n and "/PrivateFrameworks/" not in n and "/SubFrameworks/" not in n)
@@ -916,7 +927,8 @@ def _step_compile(ctx, a, dry):
         hand_classes, hand_syms = handwritten(name)
         print(f"handwritten override: {len(hand_classes)} classes, {len(hand_syms)} symbols")
     missing_p = set(g["missing"]) - hand_syms
-    dylib, cmd, srcs, n_stubs = build_shim(name, missing_p, g["kinds"], hand_classes,
+    kinds_p = kinds_by_symbol(g["kinds"], missing_p)
+    dylib, cmd, srcs, n_stubs = build_shim(name, missing_p, kinds_p, hand_classes,
                                            g["target"], g["foreign"], out, shim_src_dir, dry=dry)
     ctx["dylib"] = dylib
     print(f"sources: {', '.join(str(s) for s in srcs)}")
@@ -929,7 +941,7 @@ def _step_compile(ctx, a, dry):
         return
     os.makedirs(shim_src_dir, exist_ok=True)
     try:
-        build_shim(name, missing_p, g["kinds"], hand_classes, g["target"], g["foreign"], out, shim_src_dir)
+        build_shim(name, missing_p, kinds_p, hand_classes, g["target"], g["foreign"], out, shim_src_dir)
     except SystemExit as e:
         raise RebuildFail(f"compile failed: {e}")
     if not os.path.isfile(dylib):
