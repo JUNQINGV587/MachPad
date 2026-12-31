@@ -764,6 +764,62 @@ static const char *AppParentRedirect(const char *path, char *buf, size_t size) {
     return buf;
 }
 
+// Bundle dir = dirname of the main executable (the converted app root). Pure C.
+static const char *ShimBundleDir(void) {
+    static char bundle[PATH_MAX];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        char exe[PATH_MAX]; uint32_t n = sizeof exe;
+        int (*realNSGEP)(char *, uint32_t *) = RealLibc("_NSGetExecutablePath");
+        if (!realNSGEP || realNSGEP(exe, &n) != 0) return;
+        char *slash = strrchr(exe, '/');
+        if (!slash) return;
+        if (slash == exe) exe[1] = '\0'; else *slash = '\0';
+        strlcpy(bundle, exe, sizeof bundle);
+    });
+    return bundle[0] ? bundle : NULL;
+}
+
+// Virtual-root mapping for engines whose Win32 layer addresses the asset tree as "/": an
+// absolute path like "/Base/..." or "/Resources" names the root of the original machine, not
+// anything on disk here. Each candidate is probed against the data container and the bundle
+// (Documents, Documents/Assets, and the bundle's platform-root subdirectories under
+// <bundle>/<macRoot>/Contents); the first that exists wins, and nothing matches falls back to
+// a writable default inside the container. Real system roots and paths that already exist are
+// passed through untouched, so the mapping only fires for the virtual layout.
+static const char *VirtualRootMap(const char *path, char *buf, size_t size) {
+    if (!path || path[0] != '/' || path[1] == '\0') return path;
+    static const char *realRoots[] = { "/var/", "/private/", "/tmp/", "/usr/", "/System/", "/Library/",
+        "/Applications/", "/dev/", "/etc/", "/bin/", "/sbin/", "/opt/", "/cores/", NULL };
+    for (int i = 0; realRoots[i]; i++)
+        if (!strncmp(path, realRoots[i], strlen(realRoots[i]))) return path;
+    static int (*realAccess)(const char *, int);
+    if (!realAccess) realAccess = RealLibc("access");
+    if (!realAccess) return path;
+    if (realAccess(path, F_OK) == 0) return path;        // a real path that happens to exist
+    char roots[8][PATH_MAX]; int nr = 0;
+    const char *home = ShimHome();
+    snprintf(roots[nr++], PATH_MAX, "%s/Documents", home);
+    snprintf(roots[nr++], PATH_MAX, "%s/Documents/Assets", home);
+    const char *b = ShimBundleDir();
+    if (b) {
+        ShimConfigLoad();
+        const char *mac = gShimCfg.macRoot ? gShimCfg.macRoot : "Mac";
+        // Platform-specific asset subdirectories live under the bundle's platform root;
+        // probe the candidate layouts the converter may produce, most specific first.
+        const char *sub[] = { "Contents/Resources", "Contents/Assets", "Contents" };
+        for (size_t i = 0; i < sizeof sub / sizeof sub[0]; i++)
+            snprintf(roots[nr++], PATH_MAX, "%s/%s/%s", b, mac, sub[i]);
+    }
+    char probe[PATH_MAX];
+    for (int i = 0; i < nr; i++) {
+        if (snprintf(probe, sizeof probe, "%s%s", roots[i], path) >= (int)sizeof probe) continue;
+        if (realAccess(probe, F_OK) == 0) { strlcpy(buf, probe, size); return buf; }
+    }
+    snprintf(buf, size, "%s/Documents%s", home, path);   // writable default in the data container
+    return buf;
+}
+
 static const char *RedirectOnly(const char *path, char *buf, size_t size) {
     const char *u = ShimUERedirect(path, buf, size);
     if (u != path) return u;
@@ -778,7 +834,7 @@ static const char *RedirectOnly(const char *path, char *buf, size_t size) {
         snprintf(buf, size, "%s/%s%s", ShimHome(), r->value, hit + strlen(r->key));
         return buf;
     }
-    return path;
+    return VirtualRootMap(path, buf, size);
 }
 
 // Mac file systems ignore case and Mac games rely on it (Crimson Desert lowercases its whole

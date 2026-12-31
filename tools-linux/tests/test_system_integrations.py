@@ -322,5 +322,70 @@ class TestDlsymIntercept(unittest.TestCase):
         self.assertNotRegex(block, OFFSET, "dlsym section hardcodes an image offset")
 
 
+class TestVirtualRootMap(unittest.TestCase):
+    LIBSYS = "libSystem.m"
+
+    def _text(self, label="shim"):
+        p = os.path.join(DIRS[label], self.LIBSYS)
+        self.assertTrue(os.path.isfile(p), "%s missing %s" % (label, self.LIBSYS))
+        with open(p, encoding="utf-8") as fh:
+            return fh.read()
+
+    def test_virtual_root_map_present_both_dirs(self):
+        for label, d in DIRS.items():
+            p = os.path.join(d, self.LIBSYS)
+            self.assertTrue(os.path.isfile(p), "%s missing %s" % (label, self.LIBSYS))
+            text = open(p, encoding="utf-8").read()
+            self.assertIn("VirtualRootMap", text,
+                          "%s: VirtualRootMap missing" % label)
+            self.assertIn("ShimBundleDir", text,
+                          "%s: ShimBundleDir missing" % label)
+
+    def test_redirect_only_chains_virtual_root_map(self):
+        text = self._text()
+        # the last link of RedirectOnly must be the virtual-root mapping
+        self.assertIn("return VirtualRootMap(path, buf, size);", text,
+                      "RedirectOnly must end with VirtualRootMap")
+
+    def test_real_roots_pass_through(self):
+        text = self._text()
+        for root in ["/var/", "/private/", "/usr/", "/System/", "/Library/",
+                     "/Applications/", "/dev/", "/etc/", "/bin/", "/sbin/",
+                     "/opt/", "/cores/", "/tmp/"]:
+            self.assertIn('"%s"' % root, text,
+                          "VirtualRootMap must pass through %s" % root)
+
+    def test_existing_paths_pass_through(self):
+        text = self._text()
+        self.assertIn("if (realAccess(path, F_OK) == 0) return path;", text,
+                      "VirtualRootMap must not rewrite paths that exist")
+
+    def test_probes_container_and_bundle_roots(self):
+        text = self._text()
+        # container roots are probed as full format strings
+        for probe in ["%s/Documents", "%s/Documents/Assets"]:
+            self.assertIn('"%s"' % probe, text,
+                          "VirtualRootMap must probe %s" % probe)
+        # bundle platform-root subdirectories are probed through a candidate table
+        self.assertIn('"Contents/Resources"', text,
+                      "VirtualRootMap must probe Contents/Resources")
+        self.assertIn('"Contents/Assets"', text,
+                      "VirtualRootMap must probe Contents/Assets")
+        self.assertIn('"Contents"', text,
+                      "VirtualRootMap must probe Contents")
+        self.assertIn("%s/%s/%s", text,
+                      "VirtualRootMap must build bundle probes from the table")
+        self.assertIn("%s/Documents%s", text,
+                      "VirtualRootMap fallback must live in the data container")
+
+    def test_no_app_specific_content(self):
+        text = self._text()
+        start = text.index("// Virtual-root mapping")
+        block = text[start:start + 4000]
+        self.assertNotRegex(block, PRIVATE_PATH, "VirtualRootMap section carries a private path")
+        self.assertNotRegex(block, CRED, "VirtualRootMap section carries a credential")
+        self.assertNotRegex(block, OFFSET, "VirtualRootMap section hardcodes an image offset")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

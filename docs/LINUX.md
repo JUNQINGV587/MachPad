@@ -1041,6 +1041,20 @@ When `SHIMDlsymSlot` is absent the constructor is a no-op: apps that do not need
 hook are unaffected. The patched slot is logged to stderr (`SHIM dlsym slot patched:`)
 so a launch log shows whether the hook armed.
 
+### Virtual-root mapping
+
+Engines whose Win32 layer addresses the asset tree as `/` build absolute paths like
+`/Base/...` or `/Resources` that name the root of the original machine, not anything on
+disk here. Without a mapping every probe fails with ENOENT.
+
+`VirtualRootMap` (last link of `RedirectOnly`) maps such absolute paths onto the converted
+layout: it skips real system roots (`/var/`, `/usr/`, `/System/`, ...) and paths that
+already exist, then probes the data container (`Documents`, `Documents/Assets`) and the
+bundle's platform-root subdirectories (`Contents/Resources`, `Contents/Assets`,
+`Contents`); the first existing probe wins. Nothing matching falls back to a writable
+default inside the container. This is what lets the chdir/open/stat chain resolve the
+engine's virtual asset root on the device.
+
 ## References
 
 - Upstream: <https://github.com/zorrobyte/macos-on-ios-public> (MIT), commit `c2562a33`

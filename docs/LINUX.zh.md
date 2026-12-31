@@ -862,6 +862,17 @@ libc 解析）。其他镜像保持各自的绑定不变，影响范围只有一
 SHIMDlsymSlot 缺席时构造器是 no-op：不需要该钩子的应用不受影响。被改写的槽位会写
 到 stderr（SHIM dlsym slot patched:），启动日志能看出钩子是否已挂载。
 
+### 虚拟根映射（VirtualRootMap）
+
+Win32 层以 "/" 寻址资产树的引擎会构造出 /Base/...、/Resources 这类绝对路径，它们
+指向原机器的根，在本机磁盘上并不存在。没有映射时每次探测都报 ENOENT。
+
+VirtualRootMap（RedirectOnly 的最后一环）把这类绝对路径映射到转换后的布局：跳过真实
+系统根（/var/、/usr/、/System/ 等）与已存在的路径，然后依次探测数据容器（Documents、
+Documents/Assets）与 app 包平台根子目录（Contents/Resources、Contents/Assets、
+Contents）；第一个存在的探测结果生效。都不匹配时回退到容器内可写默认路径。chdir/
+open/stat 链由此能在设备上解析引擎的虚拟资产根。
+
 ## 参考
 
 - 上游：<https://github.com/zorrobyte/macos-on-ios-public>（MIT），commit `c2562a33`
