@@ -1100,6 +1100,10 @@ static int ShimRealDlopenPreflight(const char *path) {
 // app-parent redirect. Everything else goes straight to the real loader untouched.
 static int ShimDlShouldRedirect(const char *path) {
     if (!path || !*path) return 0;
+    // Absolute paths are already resolved: the engine hands dlopen() a full path it
+    // built from its own (already redirected) root. Rewriting those again double-prefixes
+    // them, so only relative / virtual-root paths may enter the redirect chain.
+    if (path[0] == '/') return 0;
     ShimConfigLoad();
     if (gShimCfg.appParentRedirect && *gShimCfg.appParentRedirect) {
         const char *slash = strrchr(path, '/');
