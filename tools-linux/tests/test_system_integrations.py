@@ -239,6 +239,13 @@ class TestDlopenRedirect(unittest.TestCase):
                       "re-entrancy guard missing")
         self.assertNotIn("dlsym(RTLD_NEXT", text,
                          "RTLD_NEXT resolution can re-enter the interposed entry")
+        # whitelist gate: only redirectable paths enter Redirect(); others pass through
+        self.assertIn("ShimDlShouldRedirect", text,
+                      "whitelist gate missing")
+        self.assertIn("if (!ShimDlShouldRedirect(path)) return ShimRealDlopen(path, flags);", text,
+                      "dlopen whitelist bypass missing")
+        self.assertIn("if (!ShimDlShouldRedirect(path)) return ShimRealDlopenPreflight(path);", text,
+                      "dlopen_preflight whitelist bypass missing")
 
     def test_thread_local_buffer(self):
         text = open(os.path.join(DIRS["shim"], self.LIBSYS), encoding="utf-8").read()

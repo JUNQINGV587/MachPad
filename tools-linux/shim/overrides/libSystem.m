@@ -1035,8 +1035,27 @@ static void *ShimRealDlopen(const char *path, int flags) {
 static int ShimRealDlopenPreflight(const char *path) {
     return dlopen_preflight(path);
 }
+// Whitelist gate: only paths the redirect chain could rewrite ever enter Redirect().
+// Interposing dlopen is global (every image's bindings resolve through these entries), so
+// passing every load through the redirect chain changes behaviour for loads the chain knows
+// nothing about. Cheap test first: SHIMPathRedirects keys (case-insensitive), UE markers,
+// app-parent redirect. Everything else goes straight to the real loader untouched.
+static int ShimDlShouldRedirect(const char *path) {
+    if (!path || !*path) return 0;
+    ShimConfigLoad();
+    if (gShimCfg.appParentRedirect && *gShimCfg.appParentRedirect) {
+        const char *slash = strrchr(path, '/');
+        if (slash && slash[1]) return 1;   // inside the app folder: AppParentRedirect may rewrite it
+    }
+    for (size_t i = 0; i < gShimCfg.redirectCount; i++) {
+        if (strcasestr(path, gShimCfg.redirects[i].key)) return 1;
+    }
+    if (strstr(path, "../../../") || strstr(path, "..%2F")) return 1;   // UE packaged-layout markers
+    return 0;
+}
 static void *ShimDlopen(const char *path, int flags) {
     if (tInLoader || !ShimDyldInitDone || !path || !*path) return ShimRealDlopen(path, flags);
+    if (!ShimDlShouldRedirect(path)) return ShimRealDlopen(path, flags);
     tInLoader = 1;
     static _Thread_local char buf[PATH_MAX];
     const char *p = Redirect(path, buf, sizeof buf);
@@ -1046,6 +1065,7 @@ static void *ShimDlopen(const char *path, int flags) {
 }
 static int ShimDlopenPreflight(const char *path) {
     if (tInLoader || !ShimDyldInitDone || !path || !*path) return ShimRealDlopenPreflight(path);
+    if (!ShimDlShouldRedirect(path)) return ShimRealDlopenPreflight(path);
     tInLoader = 1;
     static _Thread_local char buf[PATH_MAX];
     const char *p = Redirect(path, buf, sizeof buf);
