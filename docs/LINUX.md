@@ -1061,8 +1061,8 @@ so a launch log shows whether the hook armed.
 ### Virtual-root mapping
 
 Engines whose Win32 layer addresses the asset tree as `/` build absolute paths like
-`/Base/...` or `/Resources` that name the root of the original machine, not anything on
-disk here. Without a mapping every probe fails with ENOENT.
+`/Assets/...` (any top-level asset directory) that name the root of the original machine,
+not anything on disk here. Without a mapping every probe fails with ENOENT.
 
 `VirtualRootMap` (last link of `RedirectOnly`) maps such absolute paths onto the converted
 layout: it skips real system roots (`/var/`, `/usr/`, `/System/`, ...) and paths that

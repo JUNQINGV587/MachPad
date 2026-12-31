@@ -877,8 +877,8 @@ SHIMDlsymSlot 缺席时构造器是 no-op：不需要该钩子的应用不受影
 
 ### 虚拟根映射（VirtualRootMap）
 
-Win32 层以 "/" 寻址资产树的引擎会构造出 /Base/...、/Resources 这类绝对路径，它们
-指向原机器的根，在本机磁盘上并不存在。没有映射时每次探测都报 ENOENT。
+Win32 层以 "/" 寻址资产树的引擎会构造出 /Assets/...（某个顶层资产目录）这类绝对路径，
+它们指向原机器的根，在本机磁盘上并不存在。没有映射时每次探测都报 ENOENT。
 
 VirtualRootMap（RedirectOnly 的最后一环）把这类绝对路径映射到转换后的布局：跳过真实
 系统根（/var/、/usr/、/System/ 等）与已存在的路径，然后依次探测数据容器（Documents、

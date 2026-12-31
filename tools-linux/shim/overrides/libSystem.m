@@ -800,8 +800,8 @@ static const char *ShimBundleDir(void) {
 }
 
 // Virtual-root mapping for engines whose Win32 layer addresses the asset tree as "/": an
-// absolute path like "/Base/..." or "/Resources" names the root of the original machine, not
-// anything on disk here. Each candidate is probed against the data container and the bundle
+// absolute path like "/Assets/..." (any top-level asset directory) names the root of the
+// original machine, not anything on disk here. Each candidate is probed against the data container and the bundle
 // (Documents, Documents/Assets, and the bundle's platform-root subdirectories under
 // <bundle>/<macRoot>/Contents); the first that exists wins, and nothing matches falls back to
 // a writable default inside the container. Real system roots and paths that already exist are
