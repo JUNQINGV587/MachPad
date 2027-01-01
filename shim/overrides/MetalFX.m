@@ -1,8 +1,10 @@
 // MetalFX.m — generic MetalFX frame-interpolation prototype (game-agnostic).
 //
-// One compiled version, four jobs:
+// One compiled version, five jobs:
 //   P1  probe the game's MTLFXTemporalScaler inputs (SHIM-MFX-P1 every 60 encodes)
 //   P2  count the game's own MetalFX Frame-Interpolator probing   (SHIM-MFX-P2)
+//   P3  observe the Metal 3 spatial scaler factory and encode (SHIM-MFX-P3,
+//       first 3 calls, with the descriptor creation-time configuration)
 //   P4  probe the Metal 4 MetalFX variant factories (device+compiler) and the
 //       encode calls of the MTL4 FX objects they return (SHIM-MFX- P4, first 3)
 //   FI  when the switch file says ON, interpolate between the game's upscaled
@@ -134,6 +136,79 @@ static NSString *MfxTexInfo(id t) {
 }
 
 // ---------------------------------------------------------------------------
+// Descriptor property probes (P1 creation-time completion + P3 config log)
+//
+// Every property is read at runtime: NSSelectorFromString, a
+// respondsToSelector: guard, then objc_msgSend cast to a pointer type
+// matching the getter's return class. A property the target OS does not
+// expose yields "skipped" instead of crashing. Integer-class getters
+// (NSUInteger sizes, MTLPixelFormat / enum formats, BOOL flags) return in
+// x0 on arm64; float scales return in d0 and need their own cast. No
+// compile-time MetalFX symbol is involved - the selectors only ever exist
+// as strings.
+// ---------------------------------------------------------------------------
+static NSString *MfxDescNSUInteger(id desc, NSString *selName) {
+    SEL sel = NSSelectorFromString(selName);
+    if (!desc || !sel || ![desc respondsToSelector:sel]) return @"skipped";
+    return [NSString stringWithFormat:@"%lu",
+            (unsigned long)((NSUInteger (*)(id, SEL))objc_msgSend)(desc, sel)];
+}
+static NSString *MfxDescFormat(id desc, NSString *selName) {
+    SEL sel = NSSelectorFromString(selName);
+    if (!desc || !sel || ![desc respondsToSelector:sel]) return @"skipped";
+    return [NSString stringWithFormat:@"%ld",
+            (long)((NSInteger (*)(id, SEL))objc_msgSend)(desc, sel)];
+}
+static NSString *MfxDescFlag(id desc, NSString *selName) {
+    SEL sel = NSSelectorFromString(selName);
+    if (!desc || !sel || ![desc respondsToSelector:sel]) return @"skipped";
+    return ((BOOL (*)(id, SEL))objc_msgSend)(desc, sel) ? @"YES" : @"NO";
+}
+static NSString *MfxDescFloat(id desc, NSString *selName) {
+    SEL sel = NSSelectorFromString(selName);
+    if (!desc || !sel || ![desc respondsToSelector:sel]) return @"skipped";
+    return [NSString stringWithFormat:@"%.3f",
+            ((float (*)(id, SEL))objc_msgSend)(desc, sel)];
+}
+
+// P3 factory log: the spatial descriptor's creation-time configuration.
+// Every field is guarded; an absent property prints skipped.
+static NSString *MfxP3DescriptorConfig(id desc) {
+    return [NSString stringWithFormat:
+            @"in=%@x%@ out=%@x%@ colorFmt=%@ outFmt=%@ colorProcessingMode=%@",
+            MfxDescNSUInteger(desc, @"inputWidth"),
+            MfxDescNSUInteger(desc, @"inputHeight"),
+            MfxDescNSUInteger(desc, @"outputWidth"),
+            MfxDescNSUInteger(desc, @"outputHeight"),
+            MfxDescFormat(desc, @"colorTextureFormat"),
+            MfxDescFormat(desc, @"outputTextureFormat"),
+            MfxDescFormat(desc, @"colorProcessingMode")];
+}
+
+// P1 completion: the temporal descriptor's creation-time configuration,
+// logged on the first three factory calls. Observation only - nothing on
+// the Metal 3 temporal path (encode counting, FI wiring) changes.
+static void MfxLogTemporalDescriptor(id desc, unsigned n) {
+    MfxLog(@"P1 -[MTLFXTemporalScalerDescriptor newTemporalScalerWithDevice:] cfg #%u "
+           @"in=%@x%@ out=%@x%@ colorFmt=%@ outFmt=%@ autoExposure=%@ inputContentProperties=%@ "
+           @"contentMinScale=%@ contentMaxScale=%@ reactiveMaskEnabled=%@ reactiveMaskFmt=%@ syncInit=%@",
+           n,
+           MfxDescNSUInteger(desc, @"inputWidth"),
+           MfxDescNSUInteger(desc, @"inputHeight"),
+           MfxDescNSUInteger(desc, @"outputWidth"),
+           MfxDescNSUInteger(desc, @"outputHeight"),
+           MfxDescFormat(desc, @"colorTextureFormat"),
+           MfxDescFormat(desc, @"outputTextureFormat"),
+           MfxDescFlag(desc, @"isAutoExposureEnabled"),
+           MfxDescFlag(desc, @"isInputContentPropertiesEnabled"),
+           MfxDescFloat(desc, @"inputContentMinScale"),
+           MfxDescFloat(desc, @"inputContentMaxScale"),
+           MfxDescFlag(desc, @"isReactiveMaskTextureEnabled"),
+           MfxDescFormat(desc, @"reactiveMaskTextureFormat"),
+           MfxDescFlag(desc, @"requiresSynchronousInitialization"));
+}
+
+// ---------------------------------------------------------------------------
 // State (render-thread ownership unless noted; counters are atomic)
 // ---------------------------------------------------------------------------
 static id              gScaler;        // last-seen game temporal scaler (retained)
@@ -207,6 +282,22 @@ static BOOL  gP4EncTableFullLogged;
 static Class gP4SupHookCls[MFX_P4_SUP_HOOK_MAX];
 static IMP   gP4SupHookOrig[MFX_P4_SUP_HOOK_MAX];
 static int   gP4SupHookN;
+
+// P3 (Metal 3 spatial scaler observation): the single-colon factory
+// -[MTLFXSpatialScalerDescriptor newSpatialScalerWithDevice:] counter, the
+// encodeToCommandBuffer: observation counter on the concrete classes of the
+// scalers it returns, and the bounded owner table for those encode hooks
+// (owner class + that Method's original IMP). gSelfMaking guards the
+// factory counting so a shim-internal creation could never be logged as an
+// app call (the shim creates no spatial scalers).
+static atomic_uint gP3NewSS;   // newSpatialScalerWithDevice: calls
+static atomic_uint gP3EncN;    // encodeToCommandBuffer: observations on P3 classes
+static IMP gNewSS3Orig;        // stored original of the P3 factory method
+#define MFX_P3_ENC_HOOK_MAX 8
+static Class gP3EncHookCls[MFX_P3_ENC_HOOK_MAX];   // Method owner classes hooked
+static IMP   gP3EncHookOrig[MFX_P3_ENC_HOOK_MAX];  // each owner's original IMP
+static int   gP3EncHookN;
+static BOOL  gP3EncTableFullLogged;
 
 // ---------------------------------------------------------------------------
 // Switch files
@@ -634,6 +725,7 @@ static id MfxNewTemporalScaler(id self, SEL _cmd, id<MTLDevice> device) {
     unsigned n = atomic_fetch_add(&gP2NewTS, 1) + 1;
     if (n <= 3) MfxLog(@"P1 -[MTLFXTemporalScalerDescriptor newTemporalScalerWithDevice:] call #%u -> %@",
                         n, scaler ? @"non-nil" : @"nil");
+    if (n <= 3) MfxLogTemporalDescriptor(self, n);  // creation-time config; observation only
     if (scaler) {
         gScaler = scaler;  // latest instance wins (render-thread owned; game keeps it alive)
         Class tsCls = object_getClass(scaler);
@@ -867,6 +959,109 @@ static int MfxHookSupM4X(Class cls) {
     return 1;
 }
 
+// ---------------------------------------------------------------------------
+// P3: Metal 3 spatial scaler factory + encode observation (observation only)
+//
+// The Metal 3 spatial factory -[MTLFXSpatialScalerDescriptor
+// newSpatialScalerWithDevice:] returns the app's MTLFXSpatialScaler. The
+// hook calls the stored original IMP, returns its result untouched, counts
+// with a per-symbol atomic counter and logs the first 3 calls with the
+// descriptor's creation-time configuration (P3 log style). A non-nil result
+// gets an observation-only encodeToCommandBuffer: hook on its concrete
+// class (object_getClass): original IMP called first, counted, first 3
+// calls logged. The install is owner-aware (the Method found by class
+// lookup can belong to a superclass; MfxP4MethodOwner resolves the definer
+// and the table stores owner + that Method's original IMP) and never
+// patches a Method that already carries one of our hooks (P1 MfxEncode,
+// P4 MfxP4Encode or P3's own): such owners are skipped with a log line,
+// never double-hooked or overridden. Nothing here feeds frame
+// interpolation or generation: a missing class or method skips safely
+// (never class_addMethod, no new framework dependency - every selector is
+// resolved from a string at runtime), and the Metal 4 compiler: factory
+// hooks above stay untouched.
+// ---------------------------------------------------------------------------
+
+// Per-class original encodeToCommandBuffer: IMP lookup for P3 hooks (walks
+// the superclass chain, mirroring MfxP4FindOrig for the P4 table).
+static IMP MfxP3FindOrig(Class c) {
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        for (int i = 0; i < gP3EncHookN; i++) {
+            if (gP3EncHookCls[i] == k) return gP3EncHookOrig[i];
+        }
+    }
+    return 0;
+}
+
+// Observation-only encode hook on the concrete class of an app-created
+// Metal 3 spatial scaler: call the original IMP first (void semantics
+// unchanged), count, log the first 3 calls. No FI on this path.
+static void MfxP3Encode(id self, SEL _cmd, id<MTLCommandBuffer> cb) {
+    IMP orig = MfxP3FindOrig(object_getClass(self));
+    if (orig) ((void (*)(id, SEL, id<MTLCommandBuffer>))orig)(self, _cmd, cb);
+    unsigned n = atomic_fetch_add(&gP3EncN, 1) + 1;
+    if (n <= 3) MfxLog(@"P3 encode %@ call #%u (observation only)",
+                       NSStringFromClass([self class]), n);
+}
+
+// Record a non-nil Metal 3 spatial scaler and make sure the
+// encodeToCommandBuffer: observation hook is installed for it. Owners
+// already hooked, owners whose Method already carries a P1/P4/P3 hook and
+// classes without the method are skipped safely (logged); the table is
+// bounded and a full table logs once.
+static void MfxP3RecordScaler(id ss) {
+    if (!ss) return;
+    Class c = object_getClass(ss);
+    if (!c) return;
+    SEL encSel = NSSelectorFromString(@"encodeToCommandBuffer:");
+    Method m = class_getInstanceMethod(c, encSel);
+    if (!m) {
+        MfxLog(@"P3 encode hook skipped: %@ has no encodeToCommandBuffer:", NSStringFromClass(c));
+        return;
+    }
+    IMP cur = method_getImplementation(m);
+    if (cur == (IMP)MfxEncode || cur == (IMP)MfxP4Encode || cur == (IMP)MfxP3Encode) {
+        MfxLog(@"P3 encode hook skipped on %@: encodeToCommandBuffer: already carries an "
+                "existing observation hook (P1/P4/P3); not double-hooked", NSStringFromClass(c));
+        return;
+    }
+    Class owner = MfxP4MethodOwner(c, encSel);
+    if (!owner) owner = c;  // defensive: the lookup found m, so a definer exists
+    for (int i = 0; i < gP3EncHookN; i++) {
+        if (gP3EncHookCls[i] == owner) return;  // owner already hooked
+    }
+    if (gP3EncHookN >= MFX_P3_ENC_HOOK_MAX) {
+        if (!gP3EncTableFullLogged) {
+            gP3EncTableFullLogged = YES;
+            MfxLog(@"P3 encode hook table full (%d classes); further spatial scaler classes not hooked",
+                    MFX_P3_ENC_HOOK_MAX);
+        }
+        return;
+    }
+    gP3EncHookCls[gP3EncHookN] = owner;
+    gP3EncHookOrig[gP3EncHookN] = cur;
+    gP3EncHookN++;
+    method_setImplementation(m, (IMP)MfxP3Encode);
+    MfxLog(@"P3 encode hook installed on %@ (owner=%@; observation only)",
+            NSStringFromClass(c), NSStringFromClass(owner));
+}
+
+// Metal 3 spatial factory hook (single-colon newSpatialScalerWithDevice:).
+// Calls the stored original IMP, returns its result untouched, counts
+// (first 3 logged with the descriptor configuration) and records a non-nil
+// result. Counting honours gSelfMaking, so shim-internal creation could
+// never be logged as an app call (the shim creates no spatial scalers).
+static id MfxNewSS3(id self, SEL _cmd, id<MTLDevice> device) {
+    id r = ((id (*)(id, SEL, id<MTLDevice>))gNewSS3Orig)(self, _cmd, device);
+    if (!gSelfMaking) {
+        unsigned n = atomic_fetch_add(&gP3NewSS, 1) + 1;
+        if (n <= 3) MfxLog(@"P3 -[MTLFXSpatialScalerDescriptor newSpatialScalerWithDevice:] "
+                           "call #%u -> %@ desc[%@]",
+                           n, r ? @"non-nil" : @"nil", MfxP3DescriptorConfig(self));
+        MfxP3RecordScaler(r);
+    }
+    return r;
+}
+
 // Present one interpolated drawable between real frames: half of the measured
 // real-present interval (capped at 33 ms). Shared by both blit modes below.
 static void MfxPresentInterp(id layer, id nd, float interval) {
@@ -1062,7 +1257,7 @@ static void MfxStatsTick(void) {
 // Constructor
 // ---------------------------------------------------------------------------
 __attribute__((constructor)) static void MfxFiInit(void) {
-    MfxLog(@"shim loaded (MetalFX overrides; P1 probes + P2 counts + P4 MTL4 probes + FI in one build)");
+    MfxLog(@"shim loaded (MetalFX overrides; P1 probes + P2 counts + P3 spatial probe + P4 MTL4 probes + FI in one build)");
     atomic_store(&gBlitMode, MfxReadBlitMode());
     // Fallback channel: fully-static NSLog (no dynamic args -> no iOS redaction)
     // lands in the dvt launch stderr stream even if os_log streaming misses this
@@ -1161,6 +1356,24 @@ __attribute__((constructor)) static void MfxFiInit(void) {
         MfxLog(@"P4 MTLFXSpatialScalerDescriptor class not found; P4 spatial probe disabled");
     }
 
+    // P3: Metal 3 spatial scaler factory observation (observation only).
+    // Hooks the single-colon -[MTLFXSpatialScalerDescriptor
+    // newSpatialScalerWithDevice:] factory: counts the app's calls, logs the
+    // first 3 with the descriptor creation-time configuration and watches the
+    // returned scaler's encodeToCommandBuffer: on its concrete class. The
+    // Metal 4 compiler: variant above stays untouched; a missing class or
+    // method skips safely and nothing is added with class_addMethod.
+    Class p3ss = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
+    if (p3ss) {
+        Method m = class_getInstanceMethod(p3ss,
+                        NSSelectorFromString(@"newSpatialScalerWithDevice:"));
+        if (m) gNewSS3Orig = method_setImplementation(m, (IMP)MfxNewSS3);
+        MfxLog(@"P3 MTLFXSpatialScalerDescriptor factory hook installed (newSpatialScalerWithDevice=%@)",
+                gNewSS3Orig ? @"Y" : @"n");
+    } else {
+        MfxLog(@"P3 MTLFXSpatialScalerDescriptor class not found; P3 spatial probe disabled");
+    }
+
     // Present boundary: interpolated frames go out here.
     Class lay = NSClassFromString(@"CAMetalLayer");
     if (lay) {
@@ -1185,5 +1398,5 @@ __attribute__((constructor)) static void MfxFiInit(void) {
                               2 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(gStatsTimer, ^{ MfxStatsTick(); });
     dispatch_resume(gStatsTimer);
-    SHIMLog(@"SHIM-MFX- constructor done (P1+P2+P4+FI hooks installed, stats timer armed)");
+    SHIMLog(@"SHIM-MFX- constructor done (P1+P2+P3+P4+FI hooks installed, stats timer armed)");
 }
