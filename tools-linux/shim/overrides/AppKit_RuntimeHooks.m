@@ -391,6 +391,116 @@ static IMP Swap(Class c, SEL s, IMP imp) {
     return m ? method_setImplementation(m, imp) : NULL;
 }
 
+// MARK: Metal 4 detection matrix (card m4d01): observation-only hooks over the Metal 4
+// surface (MTLDevice factory selectors + the concrete MTL4Compiler instance class). Every
+// hook calls the original IMP and returns its result untouched; only the first
+// SHIM_METAL4_LOG_CAP calls per selector log one line (SHIM Metal4 <selector> call #n ->
+// ok|nil). Selectors are resolved from strings at runtime (no SDK constant dependency),
+// so a runtime that lacks the method is skipped safely, never added, never crashes.
+// The shim's own init probes set gMetal4SelfCall so they are never counted as application
+// calls, and the hooks are installed after those probes have run on the real IMPs.
+#define SHIM_METAL4_LOG_CAP 3
+
+// YES only while the shim itself calls a hooked selector (its init probes). Constructors
+// run single-threaded before main(), so app threads only ever observe NO.
+static BOOL gMetal4SelfCall = NO;
+
+typedef struct {
+    const char *name;     // selector name: lookup key + log text
+    IMP orig;             // original implementation, called unchanged
+    atomic_int calls;     // per-symbol call count (atomic: app threads race here)
+} ShimMetal4Sym;
+
+static const char *const kShimMetal4DeviceSels[] = {
+    "newMTL4CommandQueue",
+    "newMTL4CommandQueueWithDescriptor:error:",
+    "newCommandBuffer",
+    "newCommandAllocator",
+    "newCommandAllocatorWithDescriptor:error:",
+    "newArgumentTableWithDescriptor:error:",
+    "newCounterHeapWithDescriptor:error:",
+    "newTextureViewPoolWithDescriptor:error:",
+    "newPipelineDataSetSerializerWithDescriptor:",
+    "newTensorWithDescriptor:error:",
+    "newTensorWithDescriptor:attachments:error:",
+    "newCompilerWithDescriptor:error:",
+};
+static const char *const kShimMetal4CompilerSels[] = {
+    "newMachineLearningPipelineStateWithDescriptor:error:",
+    "newMachineLearningPipelineStateWithDescriptor:completionHandler:",
+};
+#define SHIM_METAL4_SEL_COUNT(a) (sizeof(a) / sizeof(*(a)))
+static ShimMetal4Sym gShimMetal4Syms[SHIM_METAL4_SEL_COUNT(kShimMetal4DeviceSels) + SHIM_METAL4_SEL_COUNT(kShimMetal4CompilerSels)];
+static unsigned gShimMetal4SymCount;
+
+static ShimMetal4Sym *ShimMetal4SymForSEL(SEL _cmd) {
+    const char *name = sel_getName(_cmd);
+    for (unsigned i = 0; i < gShimMetal4SymCount; i++)
+        if (gShimMetal4Syms[i].name && !strcmp(gShimMetal4Syms[i].name, name)) return &gShimMetal4Syms[i];
+    return NULL;
+}
+
+// Count one call of a hooked selector; log the first SHIM_METAL4_LOG_CAP calls only.
+// Calls made by the shim itself are not application calls and are not counted.
+static void ShimMetal4Observe(SEL _cmd, id result) {
+    if (gMetal4SelfCall) return;
+    ShimMetal4Sym *e = ShimMetal4SymForSEL(_cmd);
+    if (!e) return;
+    int n = atomic_fetch_add(&e->calls, 1) + 1;
+    if (n <= SHIM_METAL4_LOG_CAP)
+        SHIMLog(@"SHIM Metal4 %s call #%d -> %@", sel_getName(_cmd), n, result ? @"ok" : @"nil");
+}
+
+// One hook per argument count; all four forward every argument and the result verbatim.
+static __attribute__((ns_returns_retained)) id ShimMetal4Probe0(id self, SEL _cmd) {
+    ShimMetal4Sym *e = ShimMetal4SymForSEL(_cmd);
+    id r = e ? ((id (*)(id, SEL))e->orig)(self, _cmd) : nil;
+    ShimMetal4Observe(_cmd, r);
+    return r;
+}
+static __attribute__((ns_returns_retained)) id ShimMetal4Probe1(id self, SEL _cmd, id a) {
+    ShimMetal4Sym *e = ShimMetal4SymForSEL(_cmd);
+    id r = e ? ((id (*)(id, SEL, id))e->orig)(self, _cmd, a) : nil;
+    ShimMetal4Observe(_cmd, r);
+    return r;
+}
+static __attribute__((ns_returns_retained)) id ShimMetal4Probe2(id self, SEL _cmd, id a, id b) {
+    ShimMetal4Sym *e = ShimMetal4SymForSEL(_cmd);
+    id r = e ? ((id (*)(id, SEL, id, id))e->orig)(self, _cmd, a, b) : nil;
+    ShimMetal4Observe(_cmd, r);
+    return r;
+}
+static __attribute__((ns_returns_retained)) id ShimMetal4Probe3(id self, SEL _cmd, id a, id b, id c) {
+    ShimMetal4Sym *e = ShimMetal4SymForSEL(_cmd);
+    id r = e ? ((id (*)(id, SEL, id, id, id))e->orig)(self, _cmd, a, b, c) : nil;
+    ShimMetal4Observe(_cmd, r);
+    return r;
+}
+
+static IMP ShimMetal4HookForSel(const char *name) {
+    unsigned colons = 0;
+    for (const char *p = name; *p; p++) if (*p == ':') colons++;
+    if (colons == 0) return (IMP)ShimMetal4Probe0;
+    if (colons == 1) return (IMP)ShimMetal4Probe1;
+    if (colons == 2) return (IMP)ShimMetal4Probe2;
+    return (IMP)ShimMetal4Probe3;
+}
+
+// Install one hook per selector that exists on cls; record the original IMP so the hook
+// can call it. A selector the runtime lacks is skipped, never added via class_addMethod.
+static void ShimMetal4Install(Class cls, const char *const *sels, unsigned count) {
+    for (unsigned i = 0; i < count; i++) {
+        SEL sel = NSSelectorFromString([NSString stringWithUTF8String:sels[i]]);
+        Method m = (cls && sel) ? class_getInstanceMethod(cls, sel) : NULL;
+        if (!m) continue;
+        ShimMetal4Sym *e = &gShimMetal4Syms[gShimMetal4SymCount];
+        e->name = sels[i];
+        e->orig = method_setImplementation(m, ShimMetal4HookForSel(sels[i]));
+        atomic_init(&e->calls, 0);
+        gShimMetal4SymCount++;
+    }
+}
+
 __attribute__((constructor)) static void ShimAbsorbInit(void) {
     if ([NSBundle.mainBundle.infoDictionary[@"SHIMNoEarlyMetal"] boolValue]) { SHIMLog(@"SHIM early Metal setup skipped"); return; }
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -408,8 +518,12 @@ __attribute__((constructor)) static void ShimAbsorbInit(void) {
     gSupportsFamily = method_setImplementation(class_getInstanceMethod(dc, @selector(supportsFamily:)), (IMP)ShimSupportsFamily);
     gLibFile = method_setImplementation(class_getInstanceMethod(dc, @selector(newLibraryWithFile:error:)), (IMP)ShimLibFile);
     gLibSource = method_setImplementation(class_getInstanceMethod(dc, @selector(newLibraryWithSource:options:error:)), (IMP)ShimLibSource);
+    id compiler = nil;
     if (@available(iOS 26.0, *)) {
-        id compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:nil];
+        // gMetal4SelfCall: the shim's own probe must never be counted as an app call.
+        gMetal4SelfCall = YES;
+        compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:nil];
+        gMetal4SelfCall = NO;
         Method cm = compiler ? class_getInstanceMethod(object_getClass(compiler), @selector(newLibraryWithDescriptor:error:)) : NULL;
         if (cm) gC4Lib = method_setImplementation(cm, (IMP)ShimC4Lib);
     }
@@ -440,6 +554,12 @@ __attribute__((constructor)) static void ShimAbsorbInit(void) {
     gLibURL = method_setImplementation(class_getInstanceMethod(dc, @selector(newLibraryWithURL:error:)), (IMP)ShimLibURL);
     gFnConst = method_setImplementation(class_getInstanceMethod(lc, @selector(newFunctionWithName:constantValues:error:)), (IMP)ShimFnConst);
     gFnDesc = method_setImplementation(class_getInstanceMethod(lc, @selector(newFunctionWithDescriptor:error:)), (IMP)ShimFnDesc);
+    // Metal 4 detection matrix: installed LAST, after every probe above has run on the
+    // real IMPs, so no shim-internal call is counted. SHIMNoEarlyMetal=1 skips this whole
+    // constructor, like every other hook here. compiler == nil (older runtime) skips the
+    // MTL4Compiler selectors; a selector the runtime lacks is skipped too, never added.
+    ShimMetal4Install(dc, kShimMetal4DeviceSels, SHIM_METAL4_SEL_COUNT(kShimMetal4DeviceSels));
+    ShimMetal4Install(compiler ? object_getClass(compiler) : NULL, kShimMetal4CompilerSels, SHIM_METAL4_SEL_COUNT(kShimMetal4CompilerSels));
 }
 
 // MARK: reported RAM for NSProcessInfo (sysctl side is in libSystem.m)
