@@ -65,6 +65,12 @@ static void shim_metal_probe(void) {
     if (m2) shim_orig_supportsFamily = (void *)method_setImplementation(m2, (IMP)shim_supportsFamily);
     Method m3 = class_getInstanceMethod(cls, @selector(supportsTextureSampleCount:));
     if (m3) shim_orig_supportsTextureSampleCount = (void *)method_setImplementation(m3, (IMP)shim_supportsTextureSampleCount);
+    // Card m3d03: explicit Metal 3 family capability line. Runs after the hooks
+    // are installed, so the value logged is exactly what callers receive through
+    // shim_supportsFamily; the query result and the override behaviour are
+    // unchanged.
+    BOOL m3Family = [d supportsFamily:MTLGPUFamilyMetal3];
+    SHIMLog(@"SHIM Metal3 supportsFamily(MTLGPUFamilyMetal3=%ld) -> %d", (long)MTLGPUFamilyMetal3, (int)m3Family);
     NSMutableString *s = [NSMutableString stringWithString:@"SHIM Metal featureSet yes:"];
     for (NSUInteger fs = 0; fs <= 10; fs++) if ([d supportsFeatureSet:(MTLFeatureSet)fs]) [s appendFormat:@" %lu", (unsigned long)fs];
     for (NSUInteger fs = 10000; fs <= 10003; fs++) if ([d supportsFeatureSet:(MTLFeatureSet)fs]) [s appendFormat:@" %lu", (unsigned long)fs];

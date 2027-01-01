@@ -321,6 +321,11 @@ static BOOL ShimSupportsFamily(id self, SEL _cmd, MTLGPUFamily family) {
     return ((BOOL (*)(id, SEL, MTLGPUFamily))gSupportsFamily)(self, _cmd, family);
 }
 
+// Card m3d03: language-version trace helper (defined with the Metal 3 matrix
+// below); forward-declared so the newLibraryWithSource:options:error: hook can
+// report the MTLLanguageVersion the caller requested.
+static void ShimMetal3LogLanguageVersion(id opts);
+
 static IMP gLibFile, gLibSource, gC4Lib;
 static __attribute__((ns_returns_retained)) id ShimLibFile(id self, SEL _cmd, NSString *path, NSError **error) {
     NSError *e = nil;
@@ -330,6 +335,7 @@ static __attribute__((ns_returns_retained)) id ShimLibFile(id self, SEL _cmd, NS
     return lib;
 }
 static __attribute__((ns_returns_retained)) id ShimLibSource(id self, SEL _cmd, NSString *src, id opts, NSError **error) {
+    ShimMetal3LogLanguageVersion(opts);
     NSError *e = nil;
     id lib = ((id (*)(id, SEL, id, id, NSError **))gLibSource)(self, _cmd, src, opts, &e);
     SHIMLog(@"SHIM Metal newLibraryWithSource (%lu chars) -> %@ %@", (unsigned long)src.length, lib ? @"ok" : @"FAILED", e ?: @"");
@@ -501,6 +507,175 @@ static void ShimMetal4Install(Class cls, const char *const *sels, unsigned count
     }
 }
 
+// MARK: Metal 3 detection matrix (card m3d03): observation-only hooks over the
+// Metal 3 device/IO surface (MTLDevice factory selectors). Every hook calls the
+// original IMP and passes the return value and the error out-parameters through
+// untouched; only the first SHIM_METAL3_LOG_CAP calls per selector log one line
+// (SHIM Metal3 <selector> call #n -> ok|nil; the void async factory logs call #n
+// only). Selectors are resolved from strings at runtime (no SDK constant
+// dependency), so a runtime that lacks the method is skipped safely, never
+// added, never crashes. The generic selectors all take object arguments and
+// return objects; the four dedicated signatures (NSUInteger / NSError** / void)
+// get their own hooks so an integer argument never travels as an id.
+// gMetal3SelfCall mirrors the Metal 4 guard: the observe path checks it before
+// any counter (the shim's own init does not call these factories). The hooks
+// are installed inside ShimAbsorbInit after every existing probe and after the
+// whole Metal 4 matrix. Known gaps, left for later cards: drawMesh call-level,
+// acceleration-structure build/refit encoder-level, MTLIO load/commit/status-
+// level and residency commit-level observation are NOT covered here.
+#define SHIM_METAL3_LOG_CAP 3
+
+// YES only while the shim itself calls a hooked selector. The shim currently
+// calls none of these factories; the flag stays NO and the observe path still
+// checks it first, exactly like the Metal 4 matrix.
+static BOOL gMetal3SelfCall = NO;
+
+typedef struct {
+    const char *name;     // selector name: lookup key + log text
+    IMP orig;             // original implementation, called unchanged
+    atomic_int calls;     // per-symbol call count (atomic: app threads race here)
+    BOOL voidAsync;       // YES: void-returning async factory; logs call #n only
+} ShimMetal3Sym;
+
+// Generic selectors: object arguments, object result (resolved from strings at
+// runtime; a runtime lacking one skips its hook).
+static const char *const kShimMetal3DeviceSels[] = {
+    "newIOCommandQueueWithDescriptor:error:",
+    "newIOFileHandleWithURL:error:",
+    "newAccelerationStructureWithDescriptor:",
+    "newIntersectionFunctionTableWithDescriptor:",
+    "newBinaryArchiveWithDescriptor:error:",
+    "newDynamicLibraryWithURL:error:",
+    "newDynamicLibrary:error:",
+    "newResidencySetWithDescriptor:error:",
+    "newRasterizationRateMapWithDescriptor:",
+};
+// Dedicated-signature selectors: integer / void / four-argument forms the
+// generic probes must not carry (an NSUInteger must never travel as an id).
+static const char *const kShimMetal3SpecialSels[] = {
+    "newIOFileHandleWithURL:compressionMethod:error:",
+    "newAccelerationStructureWithSize:",
+    "newRenderPipelineStateWithMeshDescriptor:options:reflection:error:",
+    "newRenderPipelineStateWithMeshDescriptor:completionHandler:",
+};
+static ShimMetal3Sym gShimMetal3Syms[SHIM_METAL4_SEL_COUNT(kShimMetal3DeviceSels) + SHIM_METAL4_SEL_COUNT(kShimMetal3SpecialSels)];
+static unsigned gShimMetal3SymCount;
+
+static ShimMetal3Sym *ShimMetal3SymForSEL(SEL _cmd) {
+    const char *name = sel_getName(_cmd);
+    for (unsigned i = 0; i < gShimMetal3SymCount; i++)
+        if (gShimMetal3Syms[i].name && !strcmp(gShimMetal3Syms[i].name, name)) return &gShimMetal3Syms[i];
+    return NULL;
+}
+
+// Count one call of a hooked selector; log the first SHIM_METAL3_LOG_CAP calls
+// only. Calls made by the shim itself are not application calls and are not
+// counted (the self-call check runs before any counter is touched).
+static void ShimMetal3Observe(SEL _cmd, id result) {
+    if (gMetal3SelfCall) return;
+    ShimMetal3Sym *e = ShimMetal3SymForSEL(_cmd);
+    if (!e) return;
+    int n = atomic_fetch_add(&e->calls, 1) + 1;
+    if (n <= SHIM_METAL3_LOG_CAP) {
+        if (e->voidAsync) SHIMLog(@"SHIM Metal3 %s call #%d", sel_getName(_cmd), n);
+        else SHIMLog(@"SHIM Metal3 %s call #%d -> %@", sel_getName(_cmd), n, result ? @"ok" : @"nil");
+    }
+}
+
+// Generic hooks: one per argument count; every argument and the result travel
+// verbatim (an error out-parameter is only forwarded, never dereferenced).
+static __attribute__((ns_returns_retained)) id ShimMetal3Probe1(id self, SEL _cmd, id a) {
+    ShimMetal3Sym *e = ShimMetal3SymForSEL(_cmd);
+    id r = e ? ((id (*)(id, SEL, id))e->orig)(self, _cmd, a) : nil;
+    ShimMetal3Observe(_cmd, r);
+    return r;
+}
+static __attribute__((ns_returns_retained)) id ShimMetal3Probe2(id self, SEL _cmd, id a, id b) {
+    ShimMetal3Sym *e = ShimMetal3SymForSEL(_cmd);
+    id r = e ? ((id (*)(id, SEL, id, id))e->orig)(self, _cmd, a, b) : nil;
+    ShimMetal3Observe(_cmd, r);
+    return r;
+}
+
+// Dedicated-signature hooks: exact argument types, original result returned
+// (or void forwarded) untouched, error out-parameters forwarded only.
+// -[MTLDevice newIOFileHandleWithURL:compressionMethod:error:]
+static __attribute__((ns_returns_retained)) id ShimMetal3IOFileHandleCompression(id self, SEL _cmd, id url, NSUInteger method, NSError **error) {
+    ShimMetal3Sym *e = ShimMetal3SymForSEL(_cmd);
+    id r = e ? ((id (*)(id, SEL, id, NSUInteger, NSError **))e->orig)(self, _cmd, url, method, error) : nil;
+    ShimMetal3Observe(_cmd, r);
+    return r;
+}
+// -[MTLDevice newAccelerationStructureWithSize:]
+static __attribute__((ns_returns_retained)) id ShimMetal3ASWithSize(id self, SEL _cmd, NSUInteger size) {
+    ShimMetal3Sym *e = ShimMetal3SymForSEL(_cmd);
+    id r = e ? ((id (*)(id, SEL, NSUInteger))e->orig)(self, _cmd, size) : nil;
+    ShimMetal3Observe(_cmd, r);
+    return r;
+}
+// -[MTLDevice newRenderPipelineStateWithMeshDescriptor:options:reflection:error:]
+static __attribute__((ns_returns_retained)) id ShimMetal3MeshRPState(id self, SEL _cmd, id descriptor, NSUInteger options, id *reflection, NSError **error) {
+    ShimMetal3Sym *e = ShimMetal3SymForSEL(_cmd);
+    id r = e ? ((id (*)(id, SEL, id, NSUInteger, id *, NSError **))e->orig)(self, _cmd, descriptor, options, reflection, error) : nil;
+    ShimMetal3Observe(_cmd, r);
+    return r;
+}
+// -[MTLDevice newRenderPipelineStateWithMeshDescriptor:completionHandler:] is
+// void: forward it, then count (no result to report; the observe path logs
+// call #n only for voidAsync selectors).
+static void ShimMetal3MeshRPStateAsync(id self, SEL _cmd, id descriptor, id handler) {
+    ShimMetal3Sym *e = ShimMetal3SymForSEL(_cmd);
+    if (e) ((void (*)(id, SEL, id, id))e->orig)(self, _cmd, descriptor, handler);
+    ShimMetal3Observe(_cmd, nil);
+}
+
+static IMP ShimMetal3HookForSel(const char *name) {
+    if (!strcmp(name, "newIOFileHandleWithURL:compressionMethod:error:")) return (IMP)ShimMetal3IOFileHandleCompression;
+    if (!strcmp(name, "newAccelerationStructureWithSize:")) return (IMP)ShimMetal3ASWithSize;
+    if (!strcmp(name, "newRenderPipelineStateWithMeshDescriptor:options:reflection:error:")) return (IMP)ShimMetal3MeshRPState;
+    if (!strcmp(name, "newRenderPipelineStateWithMeshDescriptor:completionHandler:")) return (IMP)ShimMetal3MeshRPStateAsync;
+    unsigned colons = 0;
+    for (const char *p = name; *p; p++) if (*p == ':') colons++;
+    return colons <= 1 ? (IMP)ShimMetal3Probe1 : (IMP)ShimMetal3Probe2;
+}
+
+// Local protocol for the requested shader language version (card m3d03): read
+// only through a runtime-resolved selector, no SDK symbol dependency.
+@protocol ShimMetal3LanguageVersionRequest <NSObject>
+@property (nonatomic, readonly) NSInteger languageVersion;
+@end
+
+// Log the language version the caller asked newLibraryWithSource for, first
+// three requests only (absent when the options object has no languageVersion).
+// Observation only: the compile, its result and the error are untouched.
+static void ShimMetal3LogLanguageVersion(id opts) {
+    static atomic_int logged;
+    if (atomic_fetch_add(&logged, 1) >= SHIM_METAL3_LOG_CAP) return;
+    SEL lv = NSSelectorFromString(@"languageVersion");
+    if (opts && [opts respondsToSelector:lv]) {
+        NSInteger v = [(id<ShimMetal3LanguageVersionRequest>)opts languageVersion];
+        SHIMLog(@"SHIM Metal3 languageVersion=%ld", (long)v);
+    } else {
+        SHIMLog(@"SHIM Metal3 languageVersion=absent");
+    }
+}
+
+// Install one hook per selector that exists on cls; record the original IMP so
+// the hook can call it. A selector the runtime lacks is skipped; nothing is
+// ever added to the class here.
+static void ShimMetal3Install(Class cls, const char *const *sels, unsigned count) {
+    for (unsigned i = 0; i < count; i++) {
+        SEL sel = NSSelectorFromString([NSString stringWithUTF8String:sels[i]]);
+        Method m = (cls && sel) ? class_getInstanceMethod(cls, sel) : NULL;
+        if (!m) continue;
+        ShimMetal3Sym *e = &gShimMetal3Syms[gShimMetal3SymCount];
+        e->name = sels[i];
+        e->orig = method_setImplementation(m, ShimMetal3HookForSel(sels[i]));
+        e->voidAsync = !strcmp(sels[i], "newRenderPipelineStateWithMeshDescriptor:completionHandler:");
+        atomic_init(&e->calls, 0);
+        gShimMetal3SymCount++;
+    }
+}
 __attribute__((constructor)) static void ShimAbsorbInit(void) {
     if ([NSBundle.mainBundle.infoDictionary[@"SHIMNoEarlyMetal"] boolValue]) { SHIMLog(@"SHIM early Metal setup skipped"); return; }
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -560,6 +735,13 @@ __attribute__((constructor)) static void ShimAbsorbInit(void) {
     // MTL4Compiler selectors; a selector the runtime lacks is skipped too, never added.
     ShimMetal4Install(dc, kShimMetal4DeviceSels, SHIM_METAL4_SEL_COUNT(kShimMetal4DeviceSels));
     ShimMetal4Install(compiler ? object_getClass(compiler) : NULL, kShimMetal4CompilerSels, SHIM_METAL4_SEL_COUNT(kShimMetal4CompilerSels));
+    // Metal 3 detection matrix: installed last, after the Metal 4 matrix and
+    // every probe above, so no shim-internal call is counted. The shim itself
+    // does not call these factories; gMetal3SelfCall stays NO (the observe path
+    // checks it first anyway). A selector the runtime lacks is skipped, never
+    // added. MetalFX is deliberately not hooked here (P1/P3/P4 own that surface).
+    ShimMetal3Install(dc, kShimMetal3DeviceSels, SHIM_METAL4_SEL_COUNT(kShimMetal3DeviceSels));
+    ShimMetal3Install(dc, kShimMetal3SpecialSels, SHIM_METAL4_SEL_COUNT(kShimMetal3SpecialSels));
 }
 
 // MARK: reported RAM for NSProcessInfo (sysctl side is in libSystem.m)
