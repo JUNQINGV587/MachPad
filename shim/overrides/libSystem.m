@@ -47,6 +47,7 @@ static struct {
     size_t redirectCount;
     double reportedMemoryGB;        // SHIMReportedMemoryGB (0 when absent)
     const char *migrate;            // SHIMMigrateResources ("<srcRel>=<dstRel>", NULL when absent)
+    const char *link;               // SHIMLinkResources ("<srcRel>=<dstRel>", NULL when absent)
     const char *dlsymSlot;          // SHIMDlsymSlot ("0x<offset from main executable base>")
 } gShimCfg;
 
@@ -130,6 +131,7 @@ static void ParseShimConfig(void) {
     gShimCfg.macRoot = PlistString(dict, "SHIMMacRoot");
     gShimCfg.appParentRedirect = PlistString(dict, "SHIMAppParentRedirect");
     gShimCfg.migrate = PlistString(dict, "SHIMMigrateResources");
+    gShimCfg.link = PlistString(dict, "SHIMLinkResources");
     gShimCfg.dlsymSlot = PlistString(dict, "SHIMDlsymSlot");
     CFStringRef redKey = PlistKey("SHIMPathRedirects");
     CFTypeRef red = redKey ? CFDictionaryGetValue(dict, redKey) : NULL;
@@ -408,6 +410,69 @@ static void ShimMigrateResources(void) {
     int rc = pthread_create(&th, &attr, ShimMigrateThread, (void *)spec);
     pthread_attr_destroy(&attr);
     if (rc != 0) ShimMigrateLog("SHIM migrate FAIL thread errno=%d\n", rc);
+}
+
+// MARK: One-shot resource link (Info.plist SHIMLinkResources, "<srcRel>=<dstRel>").
+// Same job as SHIMMigrateResources for read-only data whose copy is too large to finish
+// before the game exits or the launch watchdog fires: symlink <home>/<dstRel> to
+// <bundle-root>/<srcRel> instead of copying it. Instant and needs no extra space; the
+// bundle copy is replaced by every reinstall, so the link is refreshed only when the
+// destination does not exist yet (a launch after reinstall drops/recreates it if stale).
+// Pure C + real libc, runs in a constructor before main() like the migration start.
+__attribute__((constructor))
+static void ShimLinkResources(void) {
+    ShimConfigLoad();
+    const char *spec = gShimCfg.link;
+    if (!spec || !*spec) return;
+    const char *eq = strchr(spec, '=');
+    if (!eq || eq == spec || eq[1] == '\0') return;
+    size_t srcLen = (size_t)(eq - spec);
+    const char *dstRel = eq + 1;
+    if (srcLen >= PATH_MAX) return;
+    char srcRel[PATH_MAX];
+    memcpy(srcRel, spec, srcLen);
+    srcRel[srcLen] = '\0';
+    char exe[PATH_MAX]; uint32_t n = sizeof exe;
+    int (*realNSGEP)(char *, uint32_t *) = RealLibc("_NSGetExecutablePath");
+    if (!realNSGEP || realNSGEP(exe, &n) != 0) return;
+    char bundle[PATH_MAX];
+    strlcpy(bundle, exe, sizeof bundle);
+    char *slash = strrchr(bundle, '/');
+    if (!slash) return;
+    if (slash == bundle) bundle[1] = '\0'; else *slash = '\0';
+    char src[PATH_MAX], dst[PATH_MAX];
+    if (snprintf(src, sizeof src, "%s/%s", bundle, srcRel) >= (int)sizeof src) return;
+    if (snprintf(dst, sizeof dst, "%s/%s", ShimHome(), dstRel) >= (int)sizeof dst) return;
+    int (*realAccess)(const char *, int) = RealLibc("access");
+    int (*realLstat)(const char *, struct stat *) = RealLibc("lstat");
+    int (*realReadlink)(const char *, char *, size_t) = RealLibc("readlink");
+    int (*realUnlink)(const char *) = RealLibc("unlink");
+    int (*realSymlink)(const char *, const char *) = RealLibc("symlink");
+    if (!realAccess || !realLstat || !realUnlink || !realSymlink) return;
+    if (realAccess(src, F_OK) != 0) { ShimMigrateLog("SHIM link skip no src\n"); return; }
+    struct stat st;
+    if (realLstat(dst, &st) == 0) {
+        // Already there: keep it while it still points at this bundle's copy; a link left
+        // by a previous install names a dead bundle path, so replace it.
+        char cur[PATH_MAX];
+        ssize_t len = (S_ISLNK(st.st_mode) && realReadlink) ? realReadlink(dst, cur, sizeof cur - 1) : -1;
+        if (len > 0) {
+            cur[len] = '\0';
+            if (strcmp(cur, src) == 0) return;
+        }
+        if (S_ISLNK(st.st_mode) && realUnlink(dst) == 0) { /* stale link removed */ }
+        else { ShimMigrateLog("SHIM link skip exists\n"); return; }
+    }
+    char dir[PATH_MAX];
+    strlcpy(dir, dst, sizeof dir);
+    char *dslash = strrchr(dir, '/');
+    if (dslash && dslash != dir) *dslash = '\0';
+    if (dir[0]) ShimMigrateMkdirp(dir);
+    if (realSymlink(src, dst) != 0) {
+        ShimMigrateLog("SHIM link FAIL errno=%d\n", errno);
+        return;
+    }
+    ShimMigrateLog("SHIM link ok %s\n", dstRel);
 }
 
 // MARK: Synthetic project descriptor for a *.uproject the package never shipped.
