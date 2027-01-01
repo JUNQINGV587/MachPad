@@ -1,6 +1,6 @@
 # Examples
 
-The three apps that validated MachPad on an iPad Pro 13" M5 (iPadOS 27.4) from Linux, no Mac.
+The apps that validated MachPad on an iPad Pro 13" M5 (iPadOS 27.4) from Linux, no Mac.
 Paths assume the toolchain layout in [`../docs/LINUX.md`](../docs/LINUX.md):
 
 ```bash
@@ -72,6 +72,29 @@ bash build.sh                            # -> out/MacProbe-unsigned.ipa
 The probe compiles its Metal shader at runtime with `newLibraryWithSource:` because the slim SDK has
 no Metal compiler. Expected syslog: `PROBE device OK queue OK layer OK`, `PROBE runtime shader OK`,
 `PROBE pipeline OK`, `PROBE window shown OK`; the screen shows a gradient triangle on pink.
+
+## metal4-pilot — native Metal 4 compilation-stage pilot
+
+A native UIKit app (no shims) for iOS 26+ that exercises the Metal 4 command model's
+compilation API and falls back to a Metal 3 triangle for regression:
+
+- `MTL4Compiler` + `MTL4LibraryDescriptor` runtime MSL compilation (no offline Metal compiler)
+- asynchronous `MTL4CompilerTask` completion handlers
+- unspecialized (flexible) render pipeline state, specialized at runtime
+- logical-to-physical color-attachment mapping, verified by texture readback
+- `MTL4PipelineDataSetSerializer` archive flushed to `Documents/` and reused on the next launch
+- classic Metal 3 offscreen triangle render + readback (PASS/FAIL from pixels)
+
+```bash
+cd examples/metal4-pilot
+SWIFT_ROOT=~/toolchain/swift-6.4.3 \
+DARWIN_ARTIFACTBUNDLE=~/.swiftpm/swift-sdks/darwin.artifactbundle \
+bash build.sh                            # -> out/MachPad-unsigned.ipa
+```
+
+Requires a device that reports `MTLGPUFamilyMetal4`; syslog lines are prefixed
+`METAL4PILOT` and the app logs `FAIL metal4_not_supported` when the device has no Metal 4
+family. `BUNDLE_ID` overrides the default `com.machpad.app`.
 
 ## Install & launch
 

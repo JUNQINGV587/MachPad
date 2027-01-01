@@ -27,6 +27,7 @@ mini-test/
 probe/probe-build/
 probe/*_screenshot_*.png
 examples/probe-linux/out/
+examples/metal4-pilot/out/
 probe/AppKit.m
 probe/Info-ios.plist
 probe/build_probe.sh
