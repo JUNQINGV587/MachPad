@@ -1,8 +1,10 @@
 // MetalFX.m — generic MetalFX frame-interpolation prototype (game-agnostic).
 //
-// One compiled version, three jobs:
+// One compiled version, four jobs:
 //   P1  probe the game's MTLFXTemporalScaler inputs (SHIM-MFX-P1 every 60 encodes)
 //   P2  count the game's own MetalFX Frame-Interpolator probing   (SHIM-MFX-P2)
+//   P4  probe the Metal 4 MetalFX variant factories (device+compiler) and the
+//       encode calls of the MTL4 FX objects they return (SHIM-MFX- P4, first 3)
 //   FI  when the switch file says ON, interpolate between the game's upscaled
 //       frames and present them ~half a frame after each real present
 //       (SHIM-MFX-stats every 2 s)
@@ -180,6 +182,24 @@ static BOOL gCbHookDone;              // cmbuffer class hooks already installed
 static id gGameLayer;                 // the game's CAMetalLayer (captured via nextDrawable)
 static void MfxPresentCommon(id layer, id drawable);  // fwd: cb hooks below call it
 static void MfxInterpBlit(id layer, float interval, id<MTLCommandBuffer> cb);  // fwd: called from FIProduce
+
+// P4 (Metal 4 MetalFX variant probes, observation only): per-symbol creation
+// counters for the four Metal 4 descriptor factories, the +supportsMetal4FX:
+// observation on the descriptor classes beyond FrameInterpolator, and the
+// encodeToCommandBuffer: observation hooks on the concrete classes of the
+// MTL4 FX objects the app creates. The shim itself creates no MTL4 objects;
+// gSelfMaking still guards the counting so a self-made object could never be
+// logged as an app call.
+static atomic_uint gP4NewFI4, gP4NewTS4, gP4NewTDS4, gP4NewSS4;
+static atomic_uint gP4SupM4;   // supportsMetal4FX: on the non-FD descriptor classes
+static atomic_uint gP4EncN;    // encodeToCommandBuffer: observations on MTL4 FX classes
+static IMP gNewFI4Orig, gNewTS4Orig, gNewTDS4Orig, gNewSS4Orig, gSupM4XOrig;
+static id   gP4FXLast;         // last-seen Metal 4 FX object (retained, like gScaler)
+#define MFX_P4_ENC_HOOK_MAX 8
+static Class gP4EncHookCls[MFX_P4_ENC_HOOK_MAX];
+static IMP   gP4EncHookOrig[MFX_P4_ENC_HOOK_MAX];
+static int   gP4EncHookN;
+static BOOL  gP4EncTableFullLogged;
 
 // ---------------------------------------------------------------------------
 // Switch files
@@ -622,6 +642,156 @@ static id MfxNewTemporalScaler(id self, SEL _cmd, id<MTLDevice> device) {
     return scaler;
 }
 
+// ---------------------------------------------------------------------------
+// P4: Metal 4 MetalFX variant probes (observation only)
+//
+// The Metal 4 descriptor factories take a device + compiler and return the
+// MTL4 FX object. Every hook below calls the stored original IMP first,
+// returns its result untouched, counts the call with a per-symbol atomic
+// counter and logs only the first 3 calls (P4 log style). When a factory
+// returns a non-nil object it is recorded as a Metal 4 FX object and its
+// concrete class (object_getClass) gets an observation-only
+// encodeToCommandBuffer: hook: original IMP called, counted, first 3 calls
+// logged. Nothing here feeds frame interpolation or generation - the MTL4
+// encode path stays unwired on purpose (known gap); a missing class or method
+// skips safely (never class_addMethod, no new framework dependency: every
+// selector is resolved from a string at runtime).
+// ---------------------------------------------------------------------------
+
+// Stored original encodeToCommandBuffer: IMPs per hooked concrete class.
+// Lookup walks the superclass chain so an instance of a subclass whose method
+// resolves to an already-hooked ancestor still reaches that ancestor's
+// original IMP.
+static IMP MfxP4FindOrig(Class c) {
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        for (int i = 0; i < gP4EncHookN; i++) {
+            if (gP4EncHookCls[i] == k) return gP4EncHookOrig[i];
+        }
+    }
+    return 0;
+}
+
+// Observation-only encode hook on the concrete class of an MTL4 FX object:
+// call the original IMP, count, log the first 3 calls. No FI on this path.
+static void MfxP4Encode(id self, SEL _cmd, id<MTLCommandBuffer> cb) {
+    IMP orig = MfxP4FindOrig(object_getClass(self));
+    if (orig) ((void (*)(id, SEL, id<MTLCommandBuffer>))orig)(self, _cmd, cb);
+    unsigned n = atomic_fetch_add(&gP4EncN, 1) + 1;
+    if (n <= 3) MfxLog(@"P4 encode %@ call #%u (observation only; M4 FI path not implemented)",
+                       NSStringFromClass([self class]), n);
+}
+
+// Record a non-nil Metal 4 FX object and make sure its concrete class carries
+// the encodeToCommandBuffer: observation hook. Installed once per class: a
+// class already in the table, or whose method already carries one of our
+// hooks (an already-hooked ancestor), is skipped; a class without the method
+// skips safely.
+static void MfxP4RecordFX(id fx) {
+    if (!fx) return;
+    gP4FXLast = fx;
+    Class c = object_getClass(fx);
+    if (!c) return;
+    for (int i = 0; i < gP4EncHookN; i++) {
+        if (gP4EncHookCls[i] == c) return;  // already hooked
+    }
+    if (gP4EncHookN >= MFX_P4_ENC_HOOK_MAX) {
+        if (!gP4EncTableFullLogged) {
+            gP4EncTableFullLogged = YES;
+            MfxLog(@"P4 encode hook table full (%d classes); further MTL4 FX classes not hooked",
+                    MFX_P4_ENC_HOOK_MAX);
+        }
+        return;
+    }
+    SEL encSel = NSSelectorFromString(@"encodeToCommandBuffer:");
+    Method m = class_getInstanceMethod(c, encSel);
+    if (!m) {
+        MfxLog(@"P4 encode hook skipped: %@ has no encodeToCommandBuffer:", NSStringFromClass(c));
+        return;
+    }
+    IMP cur = method_getImplementation(m);
+    if (cur == (IMP)MfxP4Encode) return;  // inherited from an already-hooked ancestor
+    gP4EncHookCls[gP4EncHookN] = c;
+    gP4EncHookOrig[gP4EncHookN] = cur;
+    gP4EncHookN++;
+    method_setImplementation(m, (IMP)MfxP4Encode);
+    MfxLog(@"P4 encode hook installed on %@ (observation only)", NSStringFromClass(c));
+}
+
+// Metal 4 factory hooks (device + compiler). Each calls the stored original
+// IMP, returns its result untouched, counts (first 3 logged) and records a
+// non-nil result. Counting honours gSelfMaking, so shim-internal creation
+// could never be logged as an app call (the shim creates no MTL4 objects
+// today; the guard keeps the semantics identical to MfxNewFI).
+static id MfxNewFI4(id self, SEL _cmd, id<MTLDevice> device, id compiler) {
+    id r = ((id (*)(id, SEL, id, id))gNewFI4Orig)(self, _cmd, device, compiler);
+    if (!gSelfMaking) {
+        unsigned n = atomic_fetch_add(&gP4NewFI4, 1) + 1;
+        if (n <= 3) MfxLog(@"P4 -[MTLFXFrameInterpolatorDescriptor newFrameInterpolatorWithDevice:compiler:] "
+                           "call #%u -> %@", n, r ? @"non-nil" : @"nil");
+        MfxP4RecordFX(r);
+    }
+    return r;
+}
+
+static id MfxNewTS4(id self, SEL _cmd, id<MTLDevice> device, id compiler) {
+    id r = ((id (*)(id, SEL, id, id))gNewTS4Orig)(self, _cmd, device, compiler);
+    if (!gSelfMaking) {
+        unsigned n = atomic_fetch_add(&gP4NewTS4, 1) + 1;
+        if (n <= 3) MfxLog(@"P4 -[MTLFXTemporalScalerDescriptor newTemporalScalerWithDevice:compiler:] "
+                           "call #%u -> %@", n, r ? @"non-nil" : @"nil");
+        MfxP4RecordFX(r);
+    }
+    return r;
+}
+
+static id MfxNewTDS4(id self, SEL _cmd, id<MTLDevice> device, id compiler) {
+    id r = ((id (*)(id, SEL, id, id))gNewTDS4Orig)(self, _cmd, device, compiler);
+    if (!gSelfMaking) {
+        unsigned n = atomic_fetch_add(&gP4NewTDS4, 1) + 1;
+        if (n <= 3) MfxLog(@"P4 -[MTLFXTemporalDenoisedScalerDescriptor newTemporalDenoisedScalerWithDevice:compiler:] "
+                           "call #%u -> %@", n, r ? @"non-nil" : @"nil");
+        MfxP4RecordFX(r);
+    }
+    return r;
+}
+
+static id MfxNewSS4(id self, SEL _cmd, id<MTLDevice> device, id compiler) {
+    id r = ((id (*)(id, SEL, id, id))gNewSS4Orig)(self, _cmd, device, compiler);
+    if (!gSelfMaking) {
+        unsigned n = atomic_fetch_add(&gP4NewSS4, 1) + 1;
+        if (n <= 3) MfxLog(@"P4 -[MTLFXSpatialScalerDescriptor newSpatialScalerWithDevice:compiler:] "
+                           "call #%u -> %@", n, r ? @"non-nil" : @"nil");
+        MfxP4RecordFX(r);
+    }
+    return r;
+}
+
+// +supportsMetal4FX: observation for the descriptor classes beyond
+// FrameInterpolator (whose MfxSupportsM4 hook above is untouched). Counts,
+// logs the first 3 calls with the actual receiver class, calls the stored
+// original IMP and returns its result.
+static BOOL MfxSupportsM4X(id cls, SEL _cmd, id<MTLDevice> device) {
+    unsigned n = atomic_fetch_add(&gP4SupM4, 1) + 1;
+    if (n <= 3) MfxLog(@"P4 +[%@ supportsMetal4FX:] call #%u", NSStringFromClass(cls), n);
+    BOOL r = ((BOOL (*)(id, SEL, id))gSupM4XOrig)(cls, _cmd, device);
+    if (n <= 3) MfxLog(@"P4 supportsMetal4FX: #%u -> %d", n, (int)r);
+    return r;
+}
+
+// Install MfxSupportsM4X on cls's +supportsMetal4FX:. Returns 1 installed,
+// 0 already observed (the method already carries one of our hooks - a
+// superclass method shared with the FrameInterpolator descriptor is already
+// watched there; hooking it twice would double-count and chain IMPs),
+// -1 method absent (safe skip).
+static int MfxHookSupM4X(Class cls) {
+    Method m = class_getClassMethod(cls, NSSelectorFromString(@"supportsMetal4FX:"));
+    if (!m) return -1;
+    IMP cur = method_getImplementation(m);
+    if (cur == (IMP)MfxSupportsM4 || cur == (IMP)MfxSupportsM4X) return 0;
+    gSupM4XOrig = method_setImplementation(m, (IMP)MfxSupportsM4X);
+    return 1;
+}
+
 // Present one interpolated drawable between real frames: half of the measured
 // real-present interval (capped at 33 ms). Shared by both blit modes below.
 static void MfxPresentInterp(id layer, id nd, float interval) {
@@ -817,7 +987,7 @@ static void MfxStatsTick(void) {
 // Constructor
 // ---------------------------------------------------------------------------
 __attribute__((constructor)) static void MfxFiInit(void) {
-    MfxLog(@"shim loaded (MetalFX overrides; P1 probes + P2 counts + FI in one build)");
+    MfxLog(@"shim loaded (MetalFX overrides; P1 probes + P2 counts + P4 MTL4 probes + FI in one build)");
     atomic_store(&gBlitMode, MfxReadBlitMode());
     // Fallback channel: fully-static NSLog (no dynamic args -> no iOS redaction)
     // lands in the dvt launch stderr stream even if os_log streaming misses this
@@ -866,6 +1036,56 @@ __attribute__((constructor)) static void MfxFiInit(void) {
         MfxLog(@"MTLFXTemporalScalerDescriptor class not found; P1 disabled");
     }
 
+    // P4: Metal 4 FX variant probes (observation only). The Metal 4 descriptor
+    // factories take a device + compiler; hooks record the returned MTL4 FX
+    // objects and watch their encode calls. Missing classes/methods skip
+    // safely; nothing is added with class_addMethod and no framework is
+    // linked (every selector is resolved from a string).
+    Class p4fd = NSClassFromString(@"MTLFXFrameInterpolatorDescriptor");
+    if (p4fd) {
+        Method m = class_getInstanceMethod(p4fd,
+                        NSSelectorFromString(@"newFrameInterpolatorWithDevice:compiler:"));
+        if (m) gNewFI4Orig = method_setImplementation(m, (IMP)MfxNewFI4);
+        MfxLog(@"P4 MTLFXFrameInterpolatorDescriptor M4 factory hook=%@",
+                gNewFI4Orig ? @"Y" : @"n");
+    }
+    Class p4ts = NSClassFromString(@"MTLFXTemporalScalerDescriptor");
+    if (p4ts) {
+        Method m = class_getInstanceMethod(p4ts,
+                        NSSelectorFromString(@"newTemporalScalerWithDevice:compiler:"));
+        if (m) gNewTS4Orig = method_setImplementation(m, (IMP)MfxNewTS4);
+        int sup = MfxHookSupM4X(p4ts);
+        MfxLog(@"P4 MTLFXTemporalScalerDescriptor M4 factory hook=%@ supportsMetal4FX=%@",
+                gNewTS4Orig ? @"Y" : @"n",
+                sup == 1 ? @"Y" : (sup == 0 ? @"already-covered" : @"absent"));
+    } else {
+        MfxLog(@"P4 MTLFXTemporalScalerDescriptor class not found; P4 temporal probe disabled");
+    }
+    Class p4tds = NSClassFromString(@"MTLFXTemporalDenoisedScalerDescriptor");
+    if (p4tds) {
+        Method m = class_getInstanceMethod(p4tds,
+                        NSSelectorFromString(@"newTemporalDenoisedScalerWithDevice:compiler:"));
+        if (m) gNewTDS4Orig = method_setImplementation(m, (IMP)MfxNewTDS4);
+        int sup = MfxHookSupM4X(p4tds);
+        MfxLog(@"P4 MTLFXTemporalDenoisedScalerDescriptor M4 factory hook=%@ supportsMetal4FX=%@",
+                gNewTDS4Orig ? @"Y" : @"n",
+                sup == 1 ? @"Y" : (sup == 0 ? @"already-covered" : @"absent"));
+    } else {
+        MfxLog(@"P4 MTLFXTemporalDenoisedScalerDescriptor class not found; P4 denoised probe disabled");
+    }
+    Class p4ss = NSClassFromString(@"MTLFXSpatialScalerDescriptor");
+    if (p4ss) {
+        Method m = class_getInstanceMethod(p4ss,
+                        NSSelectorFromString(@"newSpatialScalerWithDevice:compiler:"));
+        if (m) gNewSS4Orig = method_setImplementation(m, (IMP)MfxNewSS4);
+        int sup = MfxHookSupM4X(p4ss);
+        MfxLog(@"P4 MTLFXSpatialScalerDescriptor M4 factory hook=%@ supportsMetal4FX=%@",
+                gNewSS4Orig ? @"Y" : @"n",
+                sup == 1 ? @"Y" : (sup == 0 ? @"already-covered" : @"absent"));
+    } else {
+        MfxLog(@"P4 MTLFXSpatialScalerDescriptor class not found; P4 spatial probe disabled");
+    }
+
     // Present boundary: interpolated frames go out here.
     Class lay = NSClassFromString(@"CAMetalLayer");
     if (lay) {
@@ -890,5 +1110,5 @@ __attribute__((constructor)) static void MfxFiInit(void) {
                               2 * NSEC_PER_SEC, 200 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(gStatsTimer, ^{ MfxStatsTick(); });
     dispatch_resume(gStatsTimer);
-    SHIMLog(@"SHIM-MFX- constructor done (P1+P2+FI hooks installed, stats timer armed)");
+    SHIMLog(@"SHIM-MFX- constructor done (P1+P2+P4+FI hooks installed, stats timer armed)");
 }
