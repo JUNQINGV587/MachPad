@@ -171,7 +171,7 @@ class TestMetal4HooksObservationOnly(unittest.TestCase):
             body = read_text(label, d, METALFX)
             seg = hook_body(body, "BOOL", "MfxSupportsM4X")
             self.assertIsNotNone(seg, "%s: MfxSupportsM4X missing" % label)
-            self.assertIn("gSupM4XOrig)(cls, _cmd", seg,
+            self.assertIn("orig)(cls, _cmd", seg,
                           "%s: supports hook must call the original IMP" % label)
             self.assertIn("return r;", seg,
                           "%s: supports hook must return the original result" % label)
@@ -179,6 +179,63 @@ class TestMetal4HooksObservationOnly(unittest.TestCase):
                           "%s: supports hook counter missing" % label)
             self.assertRegex(seg, r"n <= 3",
                              "%s: supports hook log cap not applied" % label)
+
+    def test_per_class_orig_registry_for_supports_hook(self):
+        # Review fix (proof 1): the +supportsMetal4FX: original must be
+        # registered per hooked owner class; a single shared slot would let
+        # a later descriptor's original override an earlier one's, sending
+        # earlier classes to the wrong implementation.
+        for label, d in DIRS.items():
+            body = read_text(label, d, METALFX)
+            self.assertNotIn("gSupM4XOrig", body,
+                             "%s: single-slot supports original must be gone" % label)
+            for sym in ("gP4SupHookCls", "gP4SupHookOrig", "gP4SupHookN",
+                        "MfxP4FindSupOrig", "MFX_P4_SUP_HOOK_MAX"):
+                self.assertIn(sym, body,
+                              "%s: per-class supports registry symbol %s missing" % (label, sym))
+            seg = hook_body(body, "BOOL", "MfxSupportsM4X")
+            self.assertIsNotNone(seg, "%s: MfxSupportsM4X missing" % label)
+            self.assertIn("MfxP4FindSupOrig((Class)cls)", seg,
+                          "%s: supports hook must resolve the receiver's own original" % label)
+            install = hook_body(body, "int", "MfxHookSupM4X")
+            self.assertIsNotNone(install, "%s: MfxHookSupM4X missing" % label)
+            self.assertIn("gP4SupHookCls[gP4SupHookN] = owner", install,
+                          "%s: registry must store owner + its own original" % label)
+            # Shared/hooked Methods are never hooked twice, our own hooks are
+            # never stored as originals, and the registry cannot overflow.
+            self.assertIn("(IMP)MfxSupportsM4", install,
+                          "%s: already-observed early exit missing" % label)
+            self.assertIn("(IMP)MfxSupportsM4X", install,
+                          "%s: already-observed early exit missing" % label)
+            self.assertIn("gP4SupHookCls[i] == owner", install,
+                          "%s: owner already-registered check missing" % label)
+            self.assertIn("gP4SupHookN >= MFX_P4_SUP_HOOK_MAX", install,
+                          "%s: registry bound missing" % label)
+
+    def test_encode_hook_owner_class_tracking(self):
+        # Review fix (proof 1): class_getInstanceMethod can return an inherited
+        # Method; the install must patch and register the Method's owner class
+        # so sibling instances sharing it still reach the original IMP instead
+        # of the chain lookup failing and the encode being swallowed.
+        for label, d in DIRS.items():
+            body = read_text(label, d, METALFX)
+            for sym in ("MfxP4MethodOwner", "MfxP4ClassMethodOwner"):
+                self.assertIn(sym, body,
+                              "%s: owner-class resolver %s missing" % (label, sym))
+            rec = hook_body(body, "void", "MfxP4RecordFX")
+            self.assertIsNotNone(rec, "%s: MfxP4RecordFX missing" % label)
+            self.assertIn("MfxP4MethodOwner(c, encSel)", rec,
+                          "%s: install path must resolve the Method owner" % label)
+            self.assertIn("gP4EncHookCls[gP4EncHookN] = owner", rec,
+                          "%s: encode table must register the owner class" % label)
+            self.assertIn("gP4EncHookCls[i] == owner", rec,
+                          "%s: already-hooked check must compare owners" % label)
+            sup = hook_body(body, "int", "MfxHookSupM4X")
+            self.assertIsNotNone(sup, "%s: MfxHookSupM4X missing" % label)
+            self.assertIn("MfxP4ClassMethodOwner(cls, sel)", sup,
+                          "%s: supports install must resolve the Method owner" % label)
+            self.assertIn("gP4SupHookCls[gP4SupHookN] = owner", sup,
+                          "%s: supports registry must register the owner class" % label)
 
     def test_encode_hook_calls_original_imp_and_is_capped(self):
         for label, d in DIRS.items():

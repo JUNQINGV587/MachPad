@@ -193,13 +193,20 @@ static void MfxInterpBlit(id layer, float interval, id<MTLCommandBuffer> cb);  /
 static atomic_uint gP4NewFI4, gP4NewTS4, gP4NewTDS4, gP4NewSS4;
 static atomic_uint gP4SupM4;   // supportsMetal4FX: on the non-FD descriptor classes
 static atomic_uint gP4EncN;    // encodeToCommandBuffer: observations on MTL4 FX classes
-static IMP gNewFI4Orig, gNewTS4Orig, gNewTDS4Orig, gNewSS4Orig, gSupM4XOrig;
+static IMP gNewFI4Orig, gNewTS4Orig, gNewTDS4Orig, gNewSS4Orig;
 static id   gP4FXLast;         // last-seen Metal 4 FX object (retained, like gScaler)
 #define MFX_P4_ENC_HOOK_MAX 8
-static Class gP4EncHookCls[MFX_P4_ENC_HOOK_MAX];
-static IMP   gP4EncHookOrig[MFX_P4_ENC_HOOK_MAX];
+static Class gP4EncHookCls[MFX_P4_ENC_HOOK_MAX];   // Method owner classes hooked
+static IMP   gP4EncHookOrig[MFX_P4_ENC_HOOK_MAX];  // each owner's original IMP
 static int   gP4EncHookN;
 static BOOL  gP4EncTableFullLogged;
+// Per-class +supportsMetal4FX: originals: one slot per hooked owner class.
+// A single shared slot would let a later descriptor's original override an
+// earlier one's, sending earlier classes to the wrong implementation.
+#define MFX_P4_SUP_HOOK_MAX 4
+static Class gP4SupHookCls[MFX_P4_SUP_HOOK_MAX];
+static IMP   gP4SupHookOrig[MFX_P4_SUP_HOOK_MAX];
+static int   gP4SupHookN;
 
 // ---------------------------------------------------------------------------
 // Switch files
@@ -658,14 +665,55 @@ static id MfxNewTemporalScaler(id self, SEL _cmd, id<MTLDevice> device) {
 // selector is resolved from a string at runtime).
 // ---------------------------------------------------------------------------
 
-// Stored original encodeToCommandBuffer: IMPs per hooked concrete class.
-// Lookup walks the superclass chain so an instance of a subclass whose method
-// resolves to an already-hooked ancestor still reaches that ancestor's
-// original IMP.
+// Stored original encodeToCommandBuffer: IMPs per hooked owner class (the
+// class whose Method was patched - possibly a superclass of the instance
+// classes seen so far). Lookup walks the superclass chain, so any instance
+// whose method resolves to a hooked owner - including siblings sharing it -
+// reaches that owner's original IMP.
 static IMP MfxP4FindOrig(Class c) {
     for (Class k = c; k; k = class_getSuperclass(k)) {
         for (int i = 0; i < gP4EncHookN; i++) {
             if (gP4EncHookCls[i] == k) return gP4EncHookOrig[i];
+        }
+    }
+    return 0;
+}
+
+// The class in c's chain that defines sel: class_getInstanceMethod returns the
+// defining class's Method for every class from c up to the definer, so the
+// highest class whose lookup still returns that same Method is the owner.
+// method_setImplementation patches that Method, so installs and table entries
+// must name the owner: sibling classes sharing it resolve the original IMP
+// through the owner instead of the lookup failing.
+static Class MfxP4MethodOwner(Class c, SEL sel) {
+    Method m = class_getInstanceMethod(c, sel);
+    if (!m) return 0;
+    Class owner = 0;
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        if (class_getInstanceMethod(k, sel) == m) owner = k;
+        else break;
+    }
+    return owner;
+}
+
+// Same owner resolution for class methods (+supportsMetal4FX:).
+static Class MfxP4ClassMethodOwner(Class c, SEL sel) {
+    Method m = class_getClassMethod(c, sel);
+    if (!m) return 0;
+    Class owner = 0;
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        if (class_getClassMethod(k, sel) == m) owner = k;
+        else break;
+    }
+    return owner;
+}
+
+// Per-class original +supportsMetal4FX: IMP lookup (walks the superclass
+// chain, so a receiver whose Method is owned by a shared ancestor finds it).
+static IMP MfxP4FindSupOrig(Class c) {
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        for (int i = 0; i < gP4SupHookN; i++) {
+            if (gP4SupHookCls[i] == k) return gP4SupHookOrig[i];
         }
     }
     return 0;
@@ -681,18 +729,31 @@ static void MfxP4Encode(id self, SEL _cmd, id<MTLCommandBuffer> cb) {
                        NSStringFromClass([self class]), n);
 }
 
-// Record a non-nil Metal 4 FX object and make sure its concrete class carries
-// the encodeToCommandBuffer: observation hook. Installed once per class: a
-// class already in the table, or whose method already carries one of our
-// hooks (an already-hooked ancestor), is skipped; a class without the method
-// skips safely.
+// Record a non-nil Metal 4 FX object and make sure the encodeToCommandBuffer:
+// observation hook is installed for it. The Method found by class lookup can
+// belong to a superclass (an inherited method): method_setImplementation then
+// patches the owner's Method, affecting every sibling sharing it. So the
+// install path resolves the owner (the highest class in the leaf's chain for
+// which the lookup still returns the same Method), installs through it and
+// registers owner + original IMP; the encode hook then reaches that original
+// for any instance whose chain contains the owner. Owners already hooked (or
+// carrying one of our hooks) are skipped; a class without the method skips
+// safely; the table-full behaviour is unchanged.
 static void MfxP4RecordFX(id fx) {
     if (!fx) return;
     gP4FXLast = fx;
     Class c = object_getClass(fx);
     if (!c) return;
+    SEL encSel = NSSelectorFromString(@"encodeToCommandBuffer:");
+    Method m = class_getInstanceMethod(c, encSel);
+    if (!m) {
+        MfxLog(@"P4 encode hook skipped: %@ has no encodeToCommandBuffer:", NSStringFromClass(c));
+        return;
+    }
+    Class owner = MfxP4MethodOwner(c, encSel);
+    if (!owner) owner = c;  // defensive: the lookup found m, so a definer exists
     for (int i = 0; i < gP4EncHookN; i++) {
-        if (gP4EncHookCls[i] == c) return;  // already hooked
+        if (gP4EncHookCls[i] == owner) return;  // owner already hooked
     }
     if (gP4EncHookN >= MFX_P4_ENC_HOOK_MAX) {
         if (!gP4EncTableFullLogged) {
@@ -702,19 +763,14 @@ static void MfxP4RecordFX(id fx) {
         }
         return;
     }
-    SEL encSel = NSSelectorFromString(@"encodeToCommandBuffer:");
-    Method m = class_getInstanceMethod(c, encSel);
-    if (!m) {
-        MfxLog(@"P4 encode hook skipped: %@ has no encodeToCommandBuffer:", NSStringFromClass(c));
-        return;
-    }
     IMP cur = method_getImplementation(m);
     if (cur == (IMP)MfxP4Encode) return;  // inherited from an already-hooked ancestor
-    gP4EncHookCls[gP4EncHookN] = c;
+    gP4EncHookCls[gP4EncHookN] = owner;
     gP4EncHookOrig[gP4EncHookN] = cur;
     gP4EncHookN++;
     method_setImplementation(m, (IMP)MfxP4Encode);
-    MfxLog(@"P4 encode hook installed on %@ (observation only)", NSStringFromClass(c));
+    MfxLog(@"P4 encode hook installed on %@ (owner=%@; observation only)",
+            NSStringFromClass(c), NSStringFromClass(owner));
 }
 
 // Metal 4 factory hooks (device + compiler). Each calls the stored original
@@ -768,27 +824,46 @@ static id MfxNewSS4(id self, SEL _cmd, id<MTLDevice> device, id compiler) {
 
 // +supportsMetal4FX: observation for the descriptor classes beyond
 // FrameInterpolator (whose MfxSupportsM4 hook above is untouched). Counts,
-// logs the first 3 calls with the actual receiver class, calls the stored
-// original IMP and returns its result.
+// logs the first 3 calls with the actual receiver class, calls the original
+// IMP registered for the receiver's owner class and returns its result.
 static BOOL MfxSupportsM4X(id cls, SEL _cmd, id<MTLDevice> device) {
     unsigned n = atomic_fetch_add(&gP4SupM4, 1) + 1;
     if (n <= 3) MfxLog(@"P4 +[%@ supportsMetal4FX:] call #%u", NSStringFromClass(cls), n);
-    BOOL r = ((BOOL (*)(id, SEL, id))gSupM4XOrig)(cls, _cmd, device);
+    // The registry entry is added before the hook is installed, so the
+    // receiver's chain always contains its owner; the fallback is
+    // unreachable by construction and only guards against a guessed IMP.
+    IMP orig = MfxP4FindSupOrig((Class)cls);
+    BOOL r = orig ? ((BOOL (*)(id, SEL, id))orig)(cls, _cmd, device) : YES;
     if (n <= 3) MfxLog(@"P4 supportsMetal4FX: #%u -> %d", n, (int)r);
     return r;
 }
 
 // Install MfxSupportsM4X on cls's +supportsMetal4FX:. Returns 1 installed,
-// 0 already observed (the method already carries one of our hooks - a
-// superclass method shared with the FrameInterpolator descriptor is already
-// watched there; hooking it twice would double-count and chain IMPs),
-// -1 method absent (safe skip).
+// 0 already observed (the Method already carries one of our hooks - a
+// superclass Method shared with the FrameInterpolator descriptor or an
+// earlier descriptor is already watched there; hooking it twice would
+// double-count and chain IMPs), -1 method absent (safe skip). The registry
+// entry names the Method's owner class and the original that Method carried:
+// a later descriptor's install never overrides it (no single shared slot),
+// and one of our own hooks is never stored as an original. Registry full:
+// safe skip (0; three descriptors against a 4-slot table keeps this
+// unreachable in practice).
 static int MfxHookSupM4X(Class cls) {
-    Method m = class_getClassMethod(cls, NSSelectorFromString(@"supportsMetal4FX:"));
+    SEL sel = NSSelectorFromString(@"supportsMetal4FX:");
+    Method m = class_getClassMethod(cls, sel);
     if (!m) return -1;
     IMP cur = method_getImplementation(m);
     if (cur == (IMP)MfxSupportsM4 || cur == (IMP)MfxSupportsM4X) return 0;
-    gSupM4XOrig = method_setImplementation(m, (IMP)MfxSupportsM4X);
+    Class owner = MfxP4ClassMethodOwner(cls, sel);
+    if (!owner) owner = cls;  // defensive: the lookup found m, so a definer exists
+    for (int i = 0; i < gP4SupHookN; i++) {
+        if (gP4SupHookCls[i] == owner) return 0;  // owner already registered
+    }
+    if (gP4SupHookN >= MFX_P4_SUP_HOOK_MAX) return 0;
+    gP4SupHookCls[gP4SupHookN] = owner;
+    gP4SupHookOrig[gP4SupHookN] = cur;
+    gP4SupHookN++;
+    method_setImplementation(m, (IMP)MfxSupportsM4X);
     return 1;
 }
 
