@@ -127,6 +127,40 @@ gap 符号按库名匹配到 shim：二进制为 framework 记录的安装路径
 门禁还校验导出符号的类型一致性：两个 dylib 都定义的符号必须保持相同的函数/数据类别，
 常量被重新导出成函数（或函数被导出成数据）都会被拒绝。
 
+### 签名：离线 rcodesign 优先，xtool 回退
+
+`rebuild-shim` 在能解析出签名材料时优先用 `rcodesign`（apple-codesign 的 Rust 工具）签名：
+签名不需要 USB 连接、不需要已配对设备；配合 `--no-install` 时整个签名流程可以在没有 iPad 的
+机器上跑完。`--signer auto`（默认）在 rcodesign、密钥/证书、描述文件、entitlements 全部可解析
+时走 offline，否则回退到旧的 `xtool install` 路径；`--signer offline` / `--signer xtool` 强制
+单一路径（显式 offline 缺材料时会给出精确的缺失清单，不会静默回退）。
+
+auto/offline 下的材料来源：
+
+- **rcodesign**：`--rcodesign PATH`；否则查 `PATH`；再否则按路径排序取第一个
+  `~/ipad-poc/tools/apple-codesign-*/rcodesign`。
+- **密钥/证书**：给了 `--sign-key`（PEM）+ `--sign-cert`（DER）就用它们；否则扫描
+  `~/.config/xtool` 下 `data` 子目录中能被 plistlib 解析、且同时含 `privateKey.data`（PEM 字节）与
+  `certificate`（DER 字节）的文件——解析失败的跳过，命中多个报错要求显式参数。运行时物化到
+  `<out>/signing/`（0600）后使用。
+- **描述文件**：`--sign-profile`；否则取 `--ipa` 内嵌的
+  `Payload/<App>.app/embedded.mobileprovision`，写到 `<out>/signing/`。
+- **entitlements**：`--sign-entitlements`；否则解析描述文件内嵌 XML plist（`<?xml` 到
+  `</plist>` 之间）的 `Entitlements` 字典，写成 XML plist 到 `<out>/signing/entitlements.plist`。
+
+签名步骤把 IPA 解到 `<out>/sign-<label>-staging/`，注入描述文件，执行
+`rcodesign sign <App>.app --pem-file ... --certificate-der-file ... --entitlements-xml-file ...
+--timestamp-url none`（日志 `<out>/sign-<label>.log`），确认 `_CodeSignature/CodeResources`
+存在后把 `Payload/` 树重新打成目标 IPA。离线签名磁盘峰值约为 IPA 的 4 倍（原包 + 工作副本 +
+staging + 签名产物）；xtool 路径维持 2.2 倍。
+
+### 无线设备发现
+
+`rebuild-shim --udid` 显式给 UDID。未给时 preflight 先试 `pmd3 usbmux list`（USB）；抽不到——
+或 `--dry-run`（从不碰设备）——时回退环境变量 `PYMOBILEDEVICE3_UDID`（8 位十六进制 + 16 位
+十六进制的 UDID 格式）。若 `PYMOBILEDEVICE3_REMOTEPAIRING` 不为 `1`，preflight 会提示设置它
+（走 Wi-Fi RemotePairing 需要；工具不会替你改环境）。只有需要安装时才要求设备：离线签名 +
+`--no-install` 完全不需要设备。
 ## 5. 从零构建并运行探针
 
 ```bash

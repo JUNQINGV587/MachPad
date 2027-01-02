@@ -623,6 +623,11 @@ def main():
 #
 #   gap -> compile -> gate -> swap -> sign -> mini -> install-mini -> install-full -> smoke
 #
+# Signing prefers the offline rcodesign path (no device, no Apple ID: key/cert
+# from ~/.config/xtool/data or explicit flags, profile from the known-good IPA);
+# --signer xtool keeps the legacy xtool install path. Device discovery falls
+# back to PYMOBILEDEVICE3_UDID (wireless RemotePairing) when --udid is absent.
+#
 # Rules this section obeys (AGENTS.md "Shim rebuild & install"):
 #   * one build entry: the compile line comes from build_shim()/reexport_flags()
 #     — the same functions main() uses; never a hand-written clang line;
@@ -637,6 +642,9 @@ def main():
 
 REBUILD_STEPS = ["gap", "compile", "gate", "swap", "sign", "mini",
                  "install-mini", "install-full", "smoke"]
+
+# UDID shape as reported by pmd3 usbmux list and accepted from PYMOBILEDEVICE3_UDID.
+UDID_RE = re.compile(r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}\b")
 
 
 class RebuildFail(Exception):
@@ -757,18 +765,366 @@ def _find_xtool(a):
     return None
 
 
+def _find_rcodesign(a):
+    """rcodesign binary: --rcodesign, then PATH, then (sorted) the first existing
+    ~/ipad-poc/tools/apple-codesign-*/rcodesign. None when nothing resolves."""
+    if a.rcodesign:
+        c = a.rcodesign
+        return c if os.path.isfile(c) and os.access(c, os.X_OK) else None
+    p = shutil.which("rcodesign")
+    if p:
+        return p
+    home = os.path.expanduser("~")
+    for c in sorted(glob.glob(os.path.join(home, "ipad-poc", "tools", "apple-codesign-*", "rcodesign"))):
+        if os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def _scan_team_key_files(home):
+    """[(path, pem, der)] for the team key files under <home>/.config/xtool/data:
+    plist-parseable files carrying privateKey.data (PEM bytes) and certificate
+    (DER bytes). Files that do not parse (or lack the pair) are skipped."""
+    d = os.path.join(home, ".config", "xtool", "data")
+    hits = []
+    if not os.path.isdir(d):
+        return hits
+    for fn in sorted(os.listdir(d)):
+        p = os.path.join(d, fn)
+        if not os.path.isfile(p):
+            continue
+        try:
+            with open(p, "rb") as f:
+                obj = plistlib.load(f)
+            pk = obj.get("privateKey")
+            pem = pk.get("data") if isinstance(pk, dict) else pk
+            cert = obj.get("certificate")
+            der = cert.get("data") if isinstance(cert, dict) else cert
+            if (isinstance(pem, bytes) and pem.strip().startswith(b"-----BEGIN")
+                    and isinstance(der, bytes) and der):
+                hits.append((p, pem, der))
+        except Exception:
+            continue  # not a plist / not the team-key shape: skip
+    return hits
+
+
+def _profile_entitlements(profile_bytes):
+    """The Entitlements dict of a provisioning profile. Binary profiles wrap an
+    XML plist with non-XML bytes at both ends: take <?xml .. </plist>."""
+    i = profile_bytes.find(b"<?xml")
+    j = profile_bytes.rfind(b"</plist>")
+    if i < 0 or j < 0 or j <= i:
+        raise RebuildFail("provisioning profile carries no XML plist (no <?xml ... </plist>)")
+    try:
+        blob = plistlib.loads(profile_bytes[i:j + len(b"</plist>")])
+    except Exception as e:
+        raise RebuildFail(f"cannot parse the profile's XML plist: {e}")
+    ents = blob.get("Entitlements")
+    if not isinstance(ents, dict) or not ents:
+        raise RebuildFail("provisioning profile has no Entitlements dict")
+    return ents
+
+
+def _resolve_signer(ctx, a):
+    """Resolve --signer (auto/offline/xtool) to the signer this run uses.
+    Read-only — safe under --dry-run: locates rcodesign, the key/cert pair, the
+    provisioning profile and the entitlements source; writes nothing. Returns
+    (signer, info): info['missing'] = STOP items (bad explicit inputs),
+    info['notes'] = offline-resolution gaps (auto falls back to xtool with them
+    as the reason; an explicit --signer offline stops on them instead — never a
+    silent fallback)."""
+    info = {"missing": [], "notes": []}
+    rc = _find_rcodesign(a)
+    if a.rcodesign and rc is None:
+        info["missing"].append(f"--rcodesign {a.rcodesign!r}: not an executable file")
+    info["rcodesign"] = rc
+    # --- signing key/cert ---
+    key = cert = None
+    pem_bytes = der_bytes = None
+    key_desc = cert_desc = "MISSING"
+    if a.sign_key and a.sign_cert:
+        bad = [p for p in (a.sign_key, a.sign_cert) if not os.path.isfile(p)]
+        if bad:
+            info["missing"] += [f"signing file not found: {p}" for p in bad]
+        else:
+            key, cert = ("explicit", a.sign_key), ("explicit", a.sign_cert)
+            pem_bytes = open(a.sign_key, "rb").read()
+            der_bytes = open(a.sign_cert, "rb").read()
+            key_desc, cert_desc = a.sign_key, a.sign_cert
+    elif a.sign_key or a.sign_cert:
+        print("note: --sign-key/--sign-cert given as a partial pair; using the team key "
+              "file for both — pass both explicitly to override")
+    if key is None:
+        hits = _scan_team_key_files(os.path.expanduser("~"))
+        if len(hits) == 1:
+            key = cert = ("team", hits[0][0])
+            pem_bytes, der_bytes = hits[0][1], hits[0][2]
+            key_desc = cert_desc = f"team key file {hits[0][0]}"
+        elif len(hits) > 1:
+            info["notes"].append("multiple team key files under ~/.config/xtool/data "
+                                 f"({', '.join(os.path.basename(p) for p, _, _ in hits)}); "
+                                 "pass --sign-key/--sign-cert explicitly")
+        else:
+            info["notes"].append("no team signing key/cert under ~/.config/xtool/data "
+                                 "(pass --sign-key/--sign-cert)")
+    info["key"], info["cert"] = key, cert
+    info["pem_bytes"], info["der_bytes"] = pem_bytes, der_bytes
+    info["key_desc"], info["cert_desc"] = key_desc, cert_desc
+    # --- provisioning profile ---
+    profile = prof_bytes = None
+    profile_desc = "MISSING (pass --sign-profile)"
+    if a.sign_profile:
+        if os.path.isfile(a.sign_profile):
+            profile = ("explicit", a.sign_profile)
+            prof_bytes = open(a.sign_profile, "rb").read()
+            profile_desc = f"--sign-profile {a.sign_profile}"
+        else:
+            info["missing"].append(f"--sign-profile not found: {a.sign_profile}")
+    else:
+        member = ctx["app_prefix"] + "embedded.mobileprovision"
+        try:
+            with zipfile.ZipFile(ctx["ipa"]) as zf:
+                if member in zf.namelist():
+                    prof_bytes = zf.read(member)
+                    profile = ("ipa", member)
+                    profile_desc = f"embedded.mobileprovision inside --ipa ({member})"
+        except zipfile.BadZipFile:
+            pass
+        if profile is None:
+            info["notes"].append("no embedded.mobileprovision inside the IPA (pass --sign-profile)")
+    info["profile"], info["profile_bytes"], info["profile_desc"] = profile, prof_bytes, profile_desc
+    # --- entitlements ---
+    ents = None
+    ent_desc = "MISSING (pass --sign-entitlements)"
+    if a.sign_entitlements:
+        if os.path.isfile(a.sign_entitlements):
+            ents = ("explicit", a.sign_entitlements)
+            ent_desc = f"--sign-entitlements {a.sign_entitlements}"
+        else:
+            info["missing"].append(f"--sign-entitlements not found: {a.sign_entitlements}")
+    elif prof_bytes is not None:
+        try:
+            ents = ("profile", _profile_entitlements(prof_bytes))
+            ent_desc = "Entitlements dict extracted from the profile"
+        except RebuildFail as e:
+            info["notes"].append(f"profile carries no usable Entitlements ({e}); "
+                                 "pass --sign-entitlements")
+    info["ents"], info["ent_desc"] = ents, ent_desc
+    # --- decide ---
+    complete = bool(rc and key and cert and profile and ents)
+    if a.signer == "xtool":
+        return "xtool", {**info, "reason": "--signer xtool (legacy xtool install path)"}
+    if a.signer == "offline":
+        if complete:
+            return "offline", {**info, "reason": "--signer offline (explicit)"}
+        gaps = []
+        if rc is None:
+            gaps.append("rcodesign not found (searched: --rcodesign, PATH, "
+                        "~/ipad-poc/tools/apple-codesign-*/rcodesign)")
+        if not key:
+            gaps.append("signing key/cert (team key file under ~/.config/xtool/data "
+                        "or --sign-key/--sign-cert)")
+        if not profile:
+            gaps.append("provisioning profile (embedded.mobileprovision inside --ipa "
+                        "or --sign-profile)")
+        if not ents:
+            gaps.append("entitlements (--sign-entitlements or an Entitlements dict "
+                        "inside the profile)")
+        return "offline", {**info, "reason": "--signer offline requested, but incomplete: " + "; ".join(gaps)}
+    if complete:
+        return "offline", {**info, "reason": ("rcodesign + signing key/cert + provisioning profile "
+                                              "+ entitlements all resolve")}
+    why = list(info["notes"])
+    if rc is None:
+        why.insert(0, "rcodesign not found (searched: --rcodesign, PATH, "
+                      "~/ipad-poc/tools/apple-codesign-*/rcodesign)")
+    return "xtool", {**info, "reason": "; ".join(why) or "signing materials incomplete"}
+
+
+def _materialize_signing(ctx):
+    """Write the resolved offline-signing materials to <out>/signing/ (key
+    material 0600) and record the paths in ctx['signing']. Real mode only:
+    --dry-run never writes."""
+    info = ctx["sign_info"]
+    sdir = os.path.join(ctx["out"], "signing")
+    os.makedirs(sdir, exist_ok=True)
+
+    def w(name, data, mode=0o600):
+        p = os.path.join(sdir, name)
+        with open(p, "wb") as f:
+            f.write(data)
+        os.chmod(p, mode)
+        return p
+
+    ctx["signing"] = {
+        "pem": w("sign-key.pem", info["pem_bytes"]),
+        "cert": w("sign-cert.der", info["der_bytes"]),
+        "profile": w("embedded.mobileprovision", info["profile_bytes"], 0o644),
+        "entitlements": (info["ents"][1] if info["ents"][0] == "explicit"
+                         else w("entitlements.plist", plistlib.dumps(info["ents"][1], fmt=plistlib.FMT_XML), 0o644)),
+    }
+    print(f"signing materials: {sdir} (pem/cert 0600)")
+
+
+def _remote_pairing_note():
+    if os.environ.get("PYMOBILEDEVICE3_REMOTEPAIRING") != "1":
+        print("note: wireless RemotePairing — set PYMOBILEDEVICE3_REMOTEPAIRING=1 so "
+              "pymobiledevice3 pairs over the network (this run does not modify the environment)")
+
+
+def _adopt_env_udid(a):
+    """PYMOBILEDEVICE3_UDID fallback (wireless RemotePairing). True when adopted."""
+    raw = (os.environ.get("PYMOBILEDEVICE3_UDID") or "").strip()
+    if not raw:
+        return False
+    m = UDID_RE.search(raw)
+    if not m:
+        print(f"note: PYMOBILEDEVICE3_UDID={raw!r} is not a valid UDID "
+              "(8 hex chars '-' 16 hex chars); ignoring it")
+        return False
+    a.udid = m.group(0)
+    print(f"device: {a.udid} (PYMOBILEDEVICE3_UDID; wireless RemotePairing)")
+    _remote_pairing_note()
+    return True
+
+
+def _discover_device(a, dry, missing):
+    """Resolve a.udid: --udid, then pmd3 usbmux list (real mode only), then
+    PYMOBILEDEVICE3_UDID (wireless RemotePairing; also the dry-run path)."""
+    a.udid = a.udid or None
+    if a.udid:
+        print(f"device: {a.udid} (--udid)")
+        return True
+    if dry:
+        adopted = _adopt_env_udid(a)
+        if not adopted:
+            print("device: discovered at run time (pmd3 usbmux list, or PYMOBILEDEVICE3_UDID "
+                  "for wireless RemotePairing) — dry-run does not touch the device")
+        return adopted
+    err = None
+    try:
+        r = subprocess.run(a.pmd + ["usbmux", "list"], capture_output=True, text=True, timeout=30)
+        m = UDID_RE.search((r.stdout or "") + (r.stderr or ""))
+        if m:
+            a.udid = m.group(0)
+            print(f"device: {a.udid} (pmd3 usbmux list)")
+            return True
+    except (OSError, subprocess.TimeoutExpired) as e:
+        err = str(e)
+    if _adopt_env_udid(a):
+        return True
+    detail = f"; pmd3 usbmux list failed: {err}" if err else ""
+    missing.append("device (no UDID found" + detail +
+                   ": pass --udid, connect an iPad so pmd3 usbmux list sees it, or set "
+                   "PYMOBILEDEVICE3_UDID=<udid> for wireless RemotePairing "
+                   "(also needs PYMOBILEDEVICE3_REMOTEPAIRING=1))")
+    return False
+
+
+def _offline_sign(ctx, ipa, dest, label):
+    """Sign one IPA offline with rcodesign — no device, no Apple ID. Extract to a
+    staging dir under out/, inject embedded.mobileprovision, run
+    `rcodesign sign <app> --pem-file ... --timestamp-url none`, verify the
+    _CodeSignature, repack Payload/ into dest. The xtool path stays the
+    fallback for free-team App ID reuse semantics."""
+    out = ctx["out"]
+    rcodesign = ctx.get("rcodesign_path")
+    mat = ctx.get("signing")
+    if not rcodesign or not os.path.isfile(rcodesign):
+        raise RebuildFail(f"sign({label}): rcodesign not available ({rcodesign!r})")
+    if not mat:
+        raise RebuildFail(f"sign({label}): offline signing materials missing "
+                          "(rcodesign/key/cert/profile/entitlements)")
+    staging = os.path.join(out, f"sign-{label}-staging")
+    shutil.rmtree(staging, ignore_errors=True)
+    os.makedirs(staging)
+    try:
+        with zipfile.ZipFile(ipa) as zf:
+            for zi in zf.infolist():
+                nm = zi.filename
+                if nm.startswith("/") or ".." in nm.split("/"):
+                    raise RebuildFail(f"sign({label}): unsafe member path in {ipa}: {nm!r}")
+                zf.extract(zi, staging)
+                mode = zi.external_attr >> 16
+                if mode & 0o111:  # keep executable bits for the repack
+                    try:
+                        os.chmod(os.path.join(staging, nm), mode & 0o7777)
+                    except OSError:
+                        pass
+        payload = os.path.join(staging, "Payload")
+        apps = sorted(d for d in os.listdir(payload) if d.endswith(".app")) if os.path.isdir(payload) else []
+        if len(apps) != 1:
+            raise RebuildFail(f"sign({label}): expected one Payload/<App>.app, found {apps}")
+        app = os.path.join(payload, apps[0])
+        shutil.copyfile(mat["profile"], os.path.join(app, "embedded.mobileprovision"))
+        cmd = [rcodesign, "sign", os.path.abspath(app),
+               "--pem-file", mat["pem"],
+               "--certificate-der-file", mat["cert"],
+               "--entitlements-xml-file", mat["entitlements"],
+               "--timestamp-url", "none"]
+        log_path = os.path.join(out, f"sign-{label}.log")
+        print(f"sign({label}): {' '.join(cmd)}")
+        with open(log_path, "w") as logf:
+            r = subprocess.run(cmd, stdout=logf, stderr=subprocess.STDOUT)
+        tail = ""
+        try:
+            tail = open(log_path, errors="replace").read()[-1500:]
+        except OSError:
+            pass
+        if r.returncode:
+            raise RebuildFail(f"sign({label}): rcodesign exited rc={r.returncode}; log tail:\n{tail}")
+        if not os.path.isfile(os.path.join(app, "_CodeSignature", "CodeResources")):
+            raise RebuildFail(f"sign({label}): rcodesign exited 0 but _CodeSignature/CodeResources "
+                              f"is missing; log tail:\n{tail}")
+        if os.path.exists(dest):
+            os.remove(dest)
+        with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as z:
+            for d, _, files in os.walk(payload):
+                for f in sorted(files):
+                    full = os.path.join(d, f)
+                    z.write(full, os.path.relpath(full, staging))
+        with zipfile.ZipFile(dest) as z:
+            names = z.namelist()
+        if not any(n.endswith("embedded.mobileprovision") for n in names):
+            raise RebuildFail(f"sign({label}): {dest} does not contain embedded.mobileprovision")
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    print(f"sign({label}): ok — {dest} ({os.path.getsize(dest)} B)")
+    return dest
+
+
 def _preflight(ctx, a, dry):
-    """Discover xtool/pmd3/device/disk. Real mode: records what is missing and
+    """Discover signer/device/disk. Real mode: records what is missing and
     the caller stops before step 1. Dry mode: reports, never stops (dry-run must
     show all steps)."""
     _hr("preflight")
     missing = []
+    # --- signer: offline rcodesign preferred, xtool fallback (read-only) ---
+    signer, info = _resolve_signer(ctx, a)
+    a.signer = signer
+    ctx["signer"] = signer
+    ctx["sign_info"] = info
+    ctx["rcodesign_path"] = info["rcodesign"]
+    if signer == "offline":
+        print(f"signer: offline — rcodesign at {info['rcodesign']}")
+        print(f"  key: {info['key_desc']}")
+        print(f"  cert: {info['cert_desc']}")
+        print(f"  profile: {info['profile_desc']}")
+        print(f"  entitlements: {info['ent_desc']}")
+    else:
+        print(f"signer: xtool ({info['reason']})")
+    missing += info["missing"]
+    if a.signer == "offline" and signer == "offline":
+        missing += info["notes"]
+    # --- xtool: required only when it is the signer ---
     a.xtool_path = _find_xtool(a)
     if a.xtool_path:
         print(f"xtool: {a.xtool_path}")
-    else:
+    elif signer == "xtool":
         missing.append("xtool (searched: --xtool, PATH, ~/ipad-poc/xtool-mem-build/xtool, "
                        "~/ipad-poc/toolchain/xtool/{xtool,xtool-mem,squashfs-root/usr/bin/xtool})")
+    else:
+        print("xtool: not needed (signer=offline)")
     a.pmd = [a.pmd_python, "-m", "pymobiledevice3"]
     if os.path.isfile(a.pmd_python):
         print(f"pmd3: {a.pmd_python} ({' '.join(a.pmd)})")
@@ -778,35 +1134,31 @@ def _preflight(ctx, a, dry):
         missing.append(f"clang at {CLANG} (Swift toolchain; set SWIFT_BIN or install swift-6.x)")
     if not os.path.isdir(SDK):
         missing.append(f"iOS SDK at {SDK} (IPHONE_SDK / ~/.swiftpm/swift-sdks/darwin.artifactbundle)")
-    a.udid = a.udid or None
+    # --- device: required only when something will be installed (xtool signs
+    # through its installer, so it needs the device even under --no-install) ---
+    if (not a.no_install) or signer == "xtool":
+        _discover_device(a, dry, missing)
+    else:
+        print("device: not needed (--no-install with the offline signer: nothing is installed)")
+    # --- disk ---
+    mult = 4.3 if signer == "offline" else 2.2
     if not dry:
-        if not a.udid:
-            try:
-                r = subprocess.run(a.pmd + ["usbmux", "list"], capture_output=True, text=True, timeout=30)
-                m = re.search(r"\b[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}\b", (r.stdout or "") + (r.stderr or ""))
-                if m:
-                    a.udid = m.group(0)
-                    print(f"device: {a.udid} (pmd3 usbmux list)")
-                else:
-                    missing.append("device (no UDID in pmd3 usbmux list output; connect an iPad or pass --udid)")
-            except (OSError, subprocess.TimeoutExpired) as e:
-                missing.append(f"device (pmd3 usbmux list failed: {e})")
-        else:
-            print(f"device: {a.udid} (--udid)")
         try:
             probe = os.path.abspath(a.out)
             free = shutil.disk_usage(probe if os.path.isdir(probe) else os.path.dirname(probe) or ".").free
-            need = int(2.2 * os.path.getsize(a.ipa) + 200 * 1024 * 1024)
+            need = int(mult * os.path.getsize(a.ipa) + 200 * 1024 * 1024)
             ctx["disk"] = (free, need)
-            print(f"disk: {free / 2**30:.0f} GiB free at {probe}, need ~{need / 2**30:.0f} GiB (working+stage+signed copies)")
+            why = ("offline sign: ipa + working + staging + signed copies (~4.3x)"
+                   if signer == "offline" else "working+stage+signed copies")
+            print(f"disk: {free / 2**30:.0f} GiB free at {probe}, need ~{need / 2**30:.0f} GiB ({why})")
             if free < need:
                 missing.append(f"disk ({free / 2**30:.0f} GiB free < ~{need / 2**30:.0f} GiB needed)")
         except OSError as e:
             missing.append(f"disk (cannot stat {a.out}: {e})")
     else:
-        print(f"xtool: {'discovered at run time' if not a.xtool_path else a.xtool_path}")
-        print("device: discovered at run time (pmd3 usbmux list) — dry-run does not touch the device")
-        print("disk: checked at run time (need ~2.2x IPA size + 200 MiB)")
+        print(f"disk: checked at run time (need ~{mult:.1f}x IPA size + 200 MiB"
+              + (", offline: ipa+working+staging+signed" if signer == "offline"
+                 else ", working+stage+signed copies") + ")")
     ctx["missing"] = missing
     for m in missing:
         print(f"MISSING: {m}")
@@ -874,8 +1226,11 @@ def _step_gap(ctx, a, dry):
                 bound |= got
                 print(f"  scan: {n} ({len(data) / 2**20:.0f} MiB) -> {len(got)} symbols bound to shim", flush=True)
         if not bound:
-            raise RebuildFail(f"no binary in {a.ipa} binds to {_shim_lib(name)}.dylib — "
-                              f"nothing to rebuild for shim {name}")
+            if not dry:
+                raise RebuildFail(f"no binary in {a.ipa} binds to {_shim_lib(name)}.dylib — "
+                                  f"nothing to rebuild for shim {name}")
+            print(f"note: no binary in {a.ipa} binds to {_shim_lib(name)}.dylib — the real "
+                  "run stops here; dry-run continues with an empty gap analysis")
         missing_p, foreign_p = set(), set()
         for sym in bound:
             if target and not target.startswith("@rpath/") and idx.provides(target, sym):
@@ -1104,6 +1459,24 @@ def _step_sign(ctx, a, dry):
     out = ctx["out"]
     src = ctx.get("working") or a.ipa
     dest = os.path.join(out, "signed.ipa")
+    info = ctx.get("sign_info") or {}
+    if ctx.get("signer") == "offline":
+        print(f"sign: {src} -> {dest} (offline rcodesign; same bundle id — no new App ID)")
+        if dry:
+            print(f"sign runs: {ctx.get('rcodesign_path')} sign <Payload/App.app> "
+                  "--pem-file <out/signing/sign-key.pem> "
+                  "--certificate-der-file <out/signing/sign-cert.der> "
+                  "--entitlements-xml-file <out/signing/entitlements.plist> "
+                  "--timestamp-url none")
+            print(f"  profile source: {info.get('profile_desc', '?')}")
+            print(f"  key/cert source: {info.get('key_desc', '?')} / {info.get('cert_desc', '?')}")
+            print("stop condition: rcodesign non-zero, or no _CodeSignature/CodeResources -> "
+                  "fail with rollback")
+            return
+        _materialize_signing(ctx)
+        _offline_sign(ctx, src, dest, "full")
+        ctx["signed"] = dest
+        return
     print(f"sign: {src} -> {dest} (xtool, free team, same bundle id — no new App ID)")
     if dry:
         print("sign runs: xtool install --udid <udid> <src>; captures the staged app.ipa from")
@@ -1123,6 +1496,9 @@ def _step_mini(ctx, a, dry):
     print(f"mini: build same-bundle-id carrier from {src} (main Mach-O + Frameworks/*.dylib + Info.plist,")
     print("  no Resources; <= 40 MB) -> " + mini)
     if dry:
+        if ctx.get("signer") == "offline":
+            print("mini sign runs: same offline rcodesign path as step 5 (profile + entitlements "
+                  "resolved in preflight; embedded.mobileprovision injected before sign)")
         print("stop condition: bundle over 40 MB after build, or no Payload/<app>/Info.plist -> fail")
         return
     report = mini_carrier.build_mini(src, mini, 40)
@@ -1130,7 +1506,13 @@ def _step_mini(ctx, a, dry):
           f"size={report['size_bytes']} B (source {report['source_size']} B)")
     ctx["mini_report"] = report
     signed_mini = os.path.join(out, "mini-signed.ipa")
-    _xtool_sign(ctx, mini, signed_mini, "mini")
+    if ctx.get("signer") == "offline":
+        print("mini: signed with the same offline rcodesign profile/entitlements "
+              "(embedded.mobileprovision injected before sign)")
+        _materialize_signing(ctx)
+        _offline_sign(ctx, mini, signed_mini, "mini")
+    else:
+        _xtool_sign(ctx, mini, signed_mini, "mini")
     ctx["mini_signed"] = signed_mini
     print(f"mini: signed -> {signed_mini}")
 
@@ -1265,9 +1647,24 @@ def _rebuild_parser(argv):
     ap.add_argument("--reason", help="reason for --skip-gate (required when --skip-gate is given)")
     ap.add_argument("--xtool", help="xtool binary (default: PATH, ~/ipad-poc/xtool-mem-build/xtool, "
                                     "~/ipad-poc/toolchain/xtool/{xtool,xtool-mem,squashfs-root/usr/bin/xtool})")
+    ap.add_argument("--signer", choices=["auto", "offline", "xtool"], default="auto",
+                    help="signing path (default: %(default)s — offline rcodesign when every material "
+                         "resolves, else the legacy xtool path; 'offline'/'xtool' force that path)")
+    ap.add_argument("--rcodesign",
+                    help="rcodesign binary (default: PATH, then the first existing "
+                         "~/ipad-poc/tools/apple-codesign-*/rcodesign)")
+    ap.add_argument("--sign-key", help="signing key PEM (default: the team key file under "
+                                       "~/.config/xtool/data carrying privateKey.data + certificate)")
+    ap.add_argument("--sign-cert", help="signing certificate DER (default: the certificate of the "
+                                        "same team key file as --sign-key)")
+    ap.add_argument("--sign-profile", help="provisioning profile .mobileprovision "
+                                           "(default: embedded.mobileprovision inside --ipa)")
+    ap.add_argument("--sign-entitlements",
+                    help="entitlements XML plist (default: the Entitlements dict of the profile)")
     ap.add_argument("--pmd3", dest="pmd_python", default=os.path.expanduser("~/ipad-poc/pmd3/bin/python"),
                     help="python with pymobiledevice3 (default: %(default)s)")
-    ap.add_argument("--udid", help="device UDID (default: first device from pmd3 usbmux list)")
+    ap.add_argument("--udid", help="device UDID (default: first device from pmd3 usbmux list; "
+                                   "falls back to PYMOBILEDEVICE3_UDID for wireless RemotePairing)")
     ap.add_argument("--smoke-cmd", action="append", default=[],
                     help="custom smoke command (repeatable); default: process-alive + dyld-error check")
     return ap.parse_args(argv)

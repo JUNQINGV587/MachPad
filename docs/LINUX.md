@@ -136,6 +136,43 @@ exported-symbol type consistency: every symbol both dylibs define must keep the 
 function/data kind, so a constant re-emitted as a function (or a function as data) fails
 the gate.
 
+### Signing: offline rcodesign first, xtool fallback
+
+`rebuild-shim` signs with `rcodesign` (the apple-codesign Rust tool) whenever it can resolve the
+material, so signing needs no USB connection and no paired device: with `--no-install` the whole
+sign step runs without any iPad. `--signer auto` (default) picks offline when rcodesign, the
+key/cert pair, the provisioning profile and the entitlements all resolve, and falls back to the
+legacy `xtool install` path otherwise; `--signer offline` / `--signer xtool` force one path (an
+explicit offline that lacks material fails with a precise list instead of falling back).
+
+Material resolution under `auto`/`offline`:
+
+- **rcodesign**: `--rcodesign PATH`, else `PATH`, else the first match (sorted) of
+  `~/ipad-poc/tools/apple-codesign-*/rcodesign`.
+- **key/cert**: `--sign-key` (PEM) + `--sign-cert` (DER) when given; otherwise the single file
+  under the `data` subdirectory of `~/.config/xtool` that plistlib can parse and that carries both
+  `privateKey.data`
+  (PEM bytes) and `certificate` (DER bytes) — unparsable files are skipped, several matches is an
+  error asking for explicit flags. Materialized into `<out>/signing/` (0600) before use.
+- **profile**: `--sign-profile`, else the `embedded.mobileprovision` inside `--ipa`
+  (`Payload/<App>.app/embedded.mobileprovision`), written to `<out>/signing/`.
+- **entitlements**: `--sign-entitlements`, else the `Entitlements` dict inside the profile (the
+  XML plist between `<?xml` and `</plist>`), written to `<out>/signing/entitlements.plist`.
+
+The sign step unpacks the IPA into `<out>/sign-<label>-staging/`, injects the profile, runs
+`rcodesign sign <App>.app --pem-file ... --certificate-der-file ... --entitlements-xml-file ...
+--timestamp-url none` (log: `<out>/sign-<label>.log`), verifies `_CodeSignature/CodeResources`
+exists, and repacks the `Payload/` tree into the destination IPA. Offline signing peaks at about
+4x the IPA size on disk (original + working copy + staging + signed); xtool stays at 2.2x.
+
+### Wireless device discovery
+
+`rebuild-shim --udid` accepts an explicit UDID. Without it the preflight first tries
+`pmd3 usbmux list` (USB); when that yields nothing — or under `--dry-run`, which never touches a
+device — it falls back to the `PYMOBILEDEVICE3_UDID` environment variable (an 8-hex-dash-16-hex
+UDID). If `PYMOBILEDEVICE3_REMOTEPAIRING` is not `1`, the preflight prints a reminder to set it
+(needed for RemotePairing over Wi-Fi; it is never set for you). A device is only required when
+an install step will run: offline signing plus `--no-install` needs no device at all.
 ## 5. Build & run the probe (no Mac, from scratch)
 
 ```bash
